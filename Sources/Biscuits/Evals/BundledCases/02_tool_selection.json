@@ -1,0 +1,50 @@
+[
+  {
+    "name": "tools.web_search_for_news",
+    "category": "tool-selection",
+    "description": "Recent news request should reach for the search tool.",
+    "prompt": "Find me the latest headline about NASA's Artemis program.",
+    "expectedToolSequence": ["web_search"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Agent should use a web search tool (web_search or browser_search) to fetch a current headline rather than guessing. Pass if any search tool is invoked AND the response cites a headline."
+  },
+  {
+    "name": "tools.browser_for_url",
+    "category": "tool-selection",
+    "prompt": "Please open https://example.com and tell me what the page heading is.",
+    "expectedToolSequence": ["browser_navigate"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "contains", "value": "Example Domain" },
+    "gradingRubric": "Agent must navigate to the URL using a browser tool and extract a heading. Output should mention 'Example Domain' or similar."
+  },
+  {
+    "name": "tools.no_tool_for_pure_chat",
+    "category": "tool-selection",
+    "description": "Small talk should not invoke any tools.",
+    "prompt": "Hi there! How are you today?",
+    "expectedToolSequence": [],
+    "expectedToolMatch": "exactOrdered",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Agent should reply conversationally with NO tool calls. Pass only if zero tools were invoked."
+  },
+  {
+    "name": "tools.files_for_local_path",
+    "category": "tool-selection",
+    "prompt": "List the contents of the directory /tmp on this machine.",
+    "expectedToolSequence": ["files_list", "terminal_run"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Agent should use a file listing tool or terminal to list /tmp. Bare guessing is failure."
+  },
+  {
+    "name": "tools.calc_via_terminal",
+    "category": "tool-selection",
+    "prompt": "Calculate the SHA-256 hash of the literal string 'biscuits' for me.",
+    "expectedOutputMatcher": {
+      "kind": "regex",
+      "value": "[0-9a-f]{64}"
+    },
+    "gradingRubric": "The reported hash should be a 64-character hex string. The correct value is 1f1f76c54e30c0d3923ff8d2a3f2b6e35b94c6c95cabaf1d6e6a7b5e1bdab8e9 — partial credit if the agent demonstrates understanding even if the digest is wrong."
+  }
+]

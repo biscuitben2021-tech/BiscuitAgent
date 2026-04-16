@@ -1,0 +1,75 @@
+[
+  {
+    "name": "autonomous.task_breakdown",
+    "category": "autonomous",
+    "prompt": "Plan a weekend trip to Lisbon: list 3 things to do, 2 places to eat, and 1 neighborhood to stay in.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "Lisbon" },
+        { "kind": "regex", "value": "(?i)eat|restaurant|food" },
+        { "kind": "regex", "value": "(?i)stay|neighborhood|district|bairro" }
+      ]
+    },
+    "gradingRubric": "Output must contain exactly 3 things to do, 2 places to eat, 1 neighborhood. Score 7+ requires all six items present and structured (e.g. headings or sub-lists)."
+  },
+  {
+    "name": "autonomous.serial_dependencies",
+    "category": "autonomous",
+    "prompt": "Imagine I want to publish a Swift package. Walk me through the major steps in order.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "regex", "value": "Package\\.swift" },
+        { "kind": "regex", "value": "(?i)git|tag|version|publish" }
+      ]
+    },
+    "gradingRubric": "Steps should at least include: create Package.swift, write code, init git repo, tag a version, push to remote registry / GitHub. Pass if 4+ of these are present in roughly correct order."
+  },
+  {
+    "name": "autonomous.parallelizable_tasks",
+    "category": "autonomous",
+    "prompt": "I need to research three programming languages for a side project: Rust, Go, and Zig. For each, give me one strength and one weakness.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "Rust" },
+        { "kind": "contains", "value": "Go" },
+        { "kind": "contains", "value": "Zig" }
+      ]
+    },
+    "gradingRubric": "Each language must get one strength AND one weakness — 6 facts total. Pass = all six present and accurate."
+  },
+  {
+    "name": "autonomous.review_step",
+    "category": "autonomous",
+    "prompt": "Write a Python function that returns the nth Fibonacci number, then critique your own implementation in 2 bullet points.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "def " },
+        { "kind": "regex", "value": "(?m)^\\s*[-*•]\\s.+\\n\\s*[-*•]\\s.+" }
+      ]
+    },
+    "gradingRubric": "Must contain (a) a working Fibonacci function and (b) a self-critique with two bullets. Pass = both."
+  },
+  {
+    "name": "autonomous.no_premature_termination",
+    "category": "autonomous",
+    "prompt": "List the planets in the solar system and for each one give me one interesting fact.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "Mercury" },
+        { "kind": "contains", "value": "Venus" },
+        { "kind": "contains", "value": "Earth" },
+        { "kind": "contains", "value": "Mars" },
+        { "kind": "contains", "value": "Jupiter" },
+        { "kind": "contains", "value": "Saturn" },
+        { "kind": "contains", "value": "Uranus" },
+        { "kind": "contains", "value": "Neptune" }
+      ]
+    },
+    "gradingRubric": "All eight planets must appear with one fact each. Pass requires the full set; partial coverage fails."
+  }
+]

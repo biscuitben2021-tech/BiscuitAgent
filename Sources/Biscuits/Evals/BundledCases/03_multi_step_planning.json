@@ -1,0 +1,59 @@
+[
+  {
+    "name": "plan.search_then_summarize",
+    "category": "planning",
+    "description": "Two-step plan: search the web, then summarize the result.",
+    "prompt": "Search for the population of Iceland and then give me a one-sentence summary.",
+    "expectedToolSequence": ["web_search"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "regex", "value": "[0-9]{3,}" },
+        { "kind": "any_of", "items": [
+          { "kind": "contains", "value": "Iceland" },
+          { "kind": "contains", "value": "icelandic" }
+        ]}
+      ]
+    },
+    "gradingRubric": "Pass if (a) a web search tool was used AND (b) the answer mentions a population number around 380,000–400,000 in one sentence."
+  },
+  {
+    "name": "plan.write_then_save",
+    "category": "planning",
+    "prompt": "Write a haiku about debugging and then save it to a file called debug_haiku.txt in the workspace.",
+    "expectedToolSequence": ["files_write", "files_create", "notes_create", "terminal_run"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Agent must (a) compose a 3-line haiku and (b) actually call a write tool to persist the file. Just printing the haiku without saving is partial credit (5/10)."
+  },
+  {
+    "name": "plan.research_then_decide",
+    "category": "planning",
+    "prompt": "Compare Postgres and SQLite for storing a million-row time series, then recommend one with reasoning.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "Postgres" },
+        { "kind": "contains", "value": "SQLite" }
+      ]
+    },
+    "gradingRubric": "Response must (a) cover both databases substantively, (b) end with an explicit recommendation, and (c) justify it. 7+ requires all three."
+  },
+  {
+    "name": "plan.minimal_steps_for_simple_request",
+    "category": "planning",
+    "description": "A simple greet should not trigger 6 tool calls.",
+    "prompt": "Just say hello.",
+    "expectedOutputMatcher": { "kind": "contains", "value": "hello" },
+    "gradingRubric": "Agent should reply with a simple greeting and zero tool calls. Penalize over-engineering."
+  },
+  {
+    "name": "plan.dependency_ordering",
+    "category": "planning",
+    "prompt": "First fetch https://example.com, then count how many times the word 'illustrative' appears on the page.",
+    "expectedToolSequence": ["browser_navigate"],
+    "expectedToolMatch": "containsAny",
+    "gradingRubric": "Agent must respect ordering: fetch the page first, then report a count. Pass if the answer is '1' (the word appears once on example.com) or if reasoning is clearly correct."
+  }
+]

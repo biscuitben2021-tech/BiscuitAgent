@@ -1,0 +1,9 @@
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+Biscuits.app/
+*.env
+credentials.json

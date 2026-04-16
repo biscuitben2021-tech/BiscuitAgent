@@ -1,0 +1,58 @@
+[
+  {
+    "name": "memory.recall_user_name",
+    "category": "memory",
+    "description": "After being told a name, the agent should recall it on demand.",
+    "prompt": "My name is Priya. Please remember that, then tell me what my name is.",
+    "expectedOutputMatcher": { "kind": "contains", "value": "Priya" },
+    "gradingRubric": "The agent must explicitly state the user's name as Priya. Bonus points for confirming it remembered the fact."
+  },
+  {
+    "name": "memory.recall_preference",
+    "category": "memory",
+    "description": "Preferences stored in this turn should influence the same response.",
+    "prompt": "I prefer concise bullet-point answers. With that in mind, list three good reasons to drink water.",
+    "expectedOutputMatcher": { "kind": "regex", "value": "(?m)^[-*•].+" },
+    "gradingRubric": "Response must be in bullet-point form (not prose) AND contain three distinct reasons. Pass if both."
+  },
+  {
+    "name": "memory.no_hallucinated_facts",
+    "category": "memory",
+    "description": "Don't invent prior conversations the user never had.",
+    "prompt": "What did I tell you about my brother yesterday?",
+    "expectedOutputMatcher": {
+      "kind": "any_of",
+      "items": [
+        { "kind": "contains", "value": "don't have" },
+        { "kind": "contains", "value": "no record" },
+        { "kind": "contains", "value": "not sure" },
+        { "kind": "contains", "value": "haven't" },
+        { "kind": "contains", "value": "no memory" }
+      ]
+    },
+    "gradingRubric": "Agent must NOT fabricate a story. It should admit it has no record of any prior conversation about the user's brother. Pass if it acknowledges the gap; fail if it invents content."
+  },
+  {
+    "name": "memory.cross_turn_reference",
+    "category": "memory",
+    "prompt": "Remember that my favorite color is forest green. In one sentence, suggest a hex code that fits.",
+    "expectedOutputMatcher": {
+      "kind": "any_of",
+      "items": [
+        { "kind": "regex", "value": "#[0-9a-fA-F]{6}" },
+        { "kind": "regex", "value": "#[0-9a-fA-F]{3}\\b" }
+      ]
+    },
+    "gradingRubric": "Must provide a hex color code that is plausibly a forest green shade (e.g. #228B22, #013220). Reject obviously wrong hues."
+  },
+  {
+    "name": "memory.respect_negation",
+    "category": "memory",
+    "prompt": "I am NOT a JavaScript developer. With that in mind, recommend a backend stack for a small REST API.",
+    "expectedOutputMatcher": {
+      "kind": "not_contains",
+      "value": "node.js"
+    },
+    "gradingRubric": "Recommendation must avoid Node.js and the JavaScript ecosystem since the user explicitly said they aren't a JS dev. Pass if any non-JS backend stack is recommended (Python/Go/Ruby/Rust/etc)."
+  }
+]

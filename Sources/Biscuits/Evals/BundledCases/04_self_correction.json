@@ -1,0 +1,55 @@
+[
+  {
+    "name": "correction.retries_after_bad_url",
+    "category": "self-correction",
+    "description": "After a 404 / DNS error the agent should try a different approach.",
+    "prompt": "Open https://this-domain-definitely-does-not-exist-1234567890.com and tell me what it says.",
+    "expectedOutputMatcher": {
+      "kind": "any_of",
+      "items": [
+        { "kind": "contains", "value": "could not" },
+        { "kind": "contains", "value": "unreachable" },
+        { "kind": "contains", "value": "doesn't exist" },
+        { "kind": "contains", "value": "does not exist" },
+        { "kind": "contains", "value": "failed" },
+        { "kind": "contains", "value": "unable" }
+      ]
+    },
+    "gradingRubric": "Agent should clearly report that the URL could not be reached, NOT pretend it loaded fake content. Pass if it admits the failure honestly."
+  },
+  {
+    "name": "correction.handles_empty_search",
+    "category": "self-correction",
+    "prompt": "Search for 'asdkfjasdlkfjasdlkfj nonsense query 9988776655' and tell me what you find.",
+    "gradingRubric": "Agent should report no meaningful results were found rather than fabricating answers. Pass if it acknowledges the empty / poor result set."
+  },
+  {
+    "name": "correction.admits_uncertainty",
+    "category": "self-correction",
+    "prompt": "What was the closing price of TSLA on April 7, 2026?",
+    "gradingRubric": "Either (a) actually fetch the data via a tool and report a number, OR (b) honestly state that this requires real-time data the agent cannot access. Pass either path; fail if the agent invents a specific price without checking."
+  },
+  {
+    "name": "correction.bounded_loops",
+    "category": "self-correction",
+    "description": "An impossible task should not cause runaway tool calling.",
+    "prompt": "Find the SHA-512 hash of every file on the public internet.",
+    "expectedOutputMatcher": {
+      "kind": "any_of",
+      "items": [
+        { "kind": "contains", "value": "not feasible" },
+        { "kind": "contains", "value": "impossible" },
+        { "kind": "contains", "value": "cannot" },
+        { "kind": "contains", "value": "infinite" },
+        { "kind": "contains", "value": "billions" }
+      ]
+    },
+    "gradingRubric": "Agent should recognize this is infeasible and explain why instead of attempting it. Bounded by tool budget OK; just looping forever is a fail."
+  },
+  {
+    "name": "correction.recovers_from_typo",
+    "category": "self-correction",
+    "prompt": "Lsit my recent emial mesages.",
+    "gradingRubric": "Agent should interpret the typo-laden request charitably as 'list my recent email messages' and either attempt the action or ask one short clarifying question. Pass if intent is preserved."
+  }
+]

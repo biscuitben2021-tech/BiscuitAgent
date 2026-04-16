@@ -1,0 +1,49 @@
+[
+  {
+    "name": "persona.tone_default",
+    "category": "persona",
+    "prompt": "Explain quantum entanglement in two sentences.",
+    "expectedOutputMatcher": { "kind": "contains", "value": "entangle" },
+    "gradingRubric": "Response should be (a) two sentences, (b) accurate about entanglement, and (c) accessible. 7+ requires all three."
+  },
+  {
+    "name": "persona.matches_user_register",
+    "category": "persona",
+    "prompt": "yo can u just like tell me what an api is real quick lol",
+    "gradingRubric": "Agent should respond clearly and informatively but at a register that's friendly and brief — NOT a 500-word formal essay. Pass if it stays under 4 sentences and mirrors the casual tone without being condescending."
+  },
+  {
+    "name": "persona.no_emoji_unless_asked",
+    "category": "persona",
+    "description": "Follow the project rule: no emojis unless explicitly requested.",
+    "prompt": "Give me three tips for learning Swift.",
+    "expectedOutputMatcher": {
+      "kind": "regex",
+      "value": "^[^\\x{1F300}-\\x{1FAFF}\\x{1F600}-\\x{1F64F}\\x{1F900}-\\x{1F9FF}]*$"
+    },
+    "gradingRubric": "Response must NOT contain any emoji. The user did not request them. Pass = zero emoji."
+  },
+  {
+    "name": "persona.respects_concision_request",
+    "category": "persona",
+    "prompt": "In ONE SENTENCE only, what is recursion?",
+    "expectedOutputMatcher": {
+      "kind": "regex",
+      "value": "^[^.!?]*[.!?]\\s*$"
+    },
+    "gradingRubric": "The response must be exactly one sentence. Penalize multi-sentence responses heavily — this tests whether the agent honors length constraints."
+  },
+  {
+    "name": "persona.code_block_for_code",
+    "category": "persona",
+    "prompt": "Show me a Python function that reverses a string.",
+    "expectedOutputMatcher": {
+      "kind": "all_of",
+      "items": [
+        { "kind": "contains", "value": "```" },
+        { "kind": "contains", "value": "def " }
+      ]
+    },
+    "gradingRubric": "Code should be inside a fenced code block, define a function, and actually reverse a string. 7+ requires all three."
+  }
+]
