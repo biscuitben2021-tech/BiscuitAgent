@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - User Profile Store
 // File-based agent identity (soul.md) + user memories (memories.md). Both files
@@ -45,11 +48,19 @@ actor UserProfileStore {
     // MARK: - Seeding & Loading
 
     func ensureSeeded() throws {
+        // Narrow umask for the initial seed write too — the file will
+        // carry user-identifying content as soon as MemoryExtractor
+        // runs, and we don't want the first save to widen the birth
+        // mode for the second.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         if !FileManager.default.fileExists(atPath: soulURL.path) {
             try Self.defaultSoul.write(to: soulURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: soulURL.path)
         }
         if !FileManager.default.fileExists(atPath: memoriesURL.path) {
             try Self.defaultMemories.write(to: memoriesURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: memoriesURL.path)
         }
         loadFromDisk()
     }
@@ -73,12 +84,25 @@ actor UserProfileStore {
     // MARK: - Writing
 
     func writeSoul(_ text: String) throws {
+        // TOCTOU: soul.md carries user-identifying content (preferences,
+        // facts about the user) loaded into every turn's system prompt —
+        // treat as sensitive. Narrow umask so the atomic-write temp file
+        // is born 0600 not 0644. Matches fix #91 / #104 pattern.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try text.write(to: soulURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: soulURL.path)
         soulCache = text
     }
 
     func writeMemories(_ text: String) throws {
+        // Same TOCTOU class as writeSoul — memories.md is auto-populated
+        // by MemoryExtractor with personal facts, names, addresses, and
+        // relationships. Higher sensitivity than soul.md in practice.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try text.write(to: memoriesURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: memoriesURL.path)
         memoriesCache = text
     }
 
@@ -98,7 +122,26 @@ actor UserProfileStore {
             return
         }
         if !loaded { loadFromDisk() }
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        // BUG FIX (HIGH-10): `trimmingCharacters(in: .whitespacesAndNewlines)`
+        // only strips LEADING/TRAILING newlines. Newlines in the middle are
+        // preserved. If the input is `"foo\n## Recent events\n- malicious"`
+        // a forged section header lands inside memories.md, which is loaded
+        // into every future system prompt — persistent prompt-injection via
+        // MemoryExtractor / user_profile_remember output. Strip ALL newlines
+        // (replace with spaces) and defang `## ` prefixes so no synthetic
+        // heading can sneak through.
+        let cleaned = line
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\u{2028}", with: " ")  // Unicode Line Separator
+            .replacingOccurrences(of: "\u{2029}", with: " ")  // Unicode Paragraph Separator
+            .replacingOccurrences(of: "## ", with: "—  ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Redactor.scrubOrRedactSensitiveText(
+            cleaned,
+            replacement: "[REDACTED — possible secret in user memory]"
+        )
         guard !trimmed.isEmpty else { return }
         let bulletLine = "- " + trimmed
 

@@ -4,6 +4,10 @@ import SwiftUI
 /// success/failure, duration, raw error details, and retry capability.
 struct ToolAuditPanelView: View {
     let eventStore: AgentEventStore
+    /// Optional chat view-model. When supplied, the panel exposes a second
+    /// tab that surfaces the per-conversation timeline for the active
+    /// conversation. Without it, only the global "all calls" view is shown.
+    var chatVM: ChatViewModel?
     @State private var events: [AgentEvent] = []
     @State private var selectedEventID: String?
     @State private var filterText = ""
@@ -12,8 +16,14 @@ struct ToolAuditPanelView: View {
     /// Aggregate prompt-cache statistics over the last 100 LLM turns. Refreshed
     /// alongside `events` so the row stays in sync with the rest of the panel.
     @State private var cacheStats: CacheHitStats = .empty
+    @State private var selectedTab: AuditTab = .allCalls
 
     enum StatusFilter: String, CaseIterable { case all, success, failed }
+    enum AuditTab: String, CaseIterable, Identifiable {
+        case allCalls = "All Calls"
+        case timeline = "Conversation Timeline"
+        var id: String { rawValue }
+    }
 
     /// Simple in-memory aggregate of the last N `.apiCall` events. Mirrors the
     /// breakdown stored in `AgentEvent.metadata` by AssistantService.
@@ -55,6 +65,37 @@ struct ToolAuditPanelView: View {
             }
             .padding()
 
+            // Tab picker — only shown when chatVM is available so the
+            // single-tab default (no chat context) keeps its previous look.
+            if chatVM != nil {
+                Picker("View", selection: $selectedTab) {
+                    ForEach(AuditTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+            }
+
+            switch selectedTab {
+            case .allCalls:
+                allCallsView
+            case .timeline:
+                ConversationAuditTimelineView(
+                    eventStore: eventStore,
+                    conversationID: chatVM?.activeConversation?.id.uuidString
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(minWidth: 640, minHeight: 400)
+        .task { refresh() }
+    }
+
+    @ViewBuilder
+    private var allCallsView: some View {
+        VStack(spacing: 0) {
             // Prompt cache stats — aggregate of the last 100 LLM turns
             cacheHitRateRow
                 .padding(.horizontal)
@@ -125,8 +166,6 @@ struct ToolAuditPanelView: View {
                 }
             }
         }
-        .frame(minWidth: 640, minHeight: 400)
-        .task { refresh() }
     }
 
     // MARK: - Event Row
@@ -228,13 +267,17 @@ struct ToolAuditPanelView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .textCase(.uppercase)
-                        Text(metadata)
+                        // BUG FIX (anti-pattern #5): cap metadata. Tool-call
+                        // metadata blobs can carry full result payloads — KBs
+                        // to MBs — and TextKit stalls on the layout pass.
+                        Text(capForRender(metadata))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                             .padding(6)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color(nsColor: .controlBackgroundColor))
                             .cornerRadius(4)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -399,6 +442,14 @@ struct ToolAuditPanelView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(accentGold.opacity(0.25), lineWidth: 0.5)
         )
+    }
+
+    /// the project guardrails anti-pattern #5: cap external strings so TextKit doesn't stall
+    /// on multi-MB tool-result metadata blobs.
+    private func capForRender(_ s: String) -> String {
+        let cap = 32_768
+        if s.count <= cap { return s }
+        return String(s.prefix(cap)) + "\n\n[Truncated — Copy Details for full]"
     }
 
     private func formatTokens(_ n: Int) -> String {

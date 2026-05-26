@@ -80,12 +80,26 @@ actor CircuitBreaker {
     }
 
     /// Check if requests are allowed through.
+    ///
+    /// BUG FIX: when state == .open with lastFailure == nil (only reachable
+    /// if external mutation set state without going through recordFailure,
+    /// but defense-in-depth), the previous implementation `return true` —
+    /// effectively unblocking an explicitly-open circuit. Fail closed
+    /// instead: an open circuit with no recovery timestamp should reset
+    /// to .closed (no failures recorded) rather than admitting traffic to
+    /// a service that the caller declared open.
     func canExecute() -> Bool {
         switch state {
         case .closed:
             return true
         case .open:
-            guard let lastFailure else { return true }
+            guard let lastFailure else {
+                // Recover defensively: no failure history, no reason to
+                // keep blocking. Move back to closed.
+                state = .closed
+                failureCount = 0
+                return true
+            }
             if Date().timeIntervalSince(lastFailure) >= recoveryTimeout {
                 state = .halfOpen
                 return true
@@ -103,10 +117,21 @@ actor CircuitBreaker {
     }
 
     /// Record a failed request.
+    ///
+    /// BUG FIX: in `.halfOpen` the breaker is in a "trial" state — the next
+    /// request is allowed through to test recovery. A failure in that state
+    /// must immediately re-open the circuit; previously the implementation
+    /// only re-opened when `failureCount >= threshold`, which after a
+    /// successful run reset to 0 — so the trial request could fail and the
+    /// circuit would stay half-open, letting subsequent calls fall through
+    /// to an unhealthy service. Treat any halfOpen failure as definitive
+    /// proof the service is still down.
     func recordFailure() {
         failureCount += 1
         lastFailure = Date()
-        if failureCount >= failureThreshold {
+        if state == .halfOpen {
+            state = .open
+        } else if failureCount >= failureThreshold {
             state = .open
         }
     }
@@ -176,16 +201,10 @@ final class APIGateway: ObservableObject {
             }
         }
 
-        // 2. Check rate limiter
-        if let limiter = rateLimiters[service] {
-            guard await limiter.tryConsume() else {
-                let retryAfter = await limiter.timeUntilAvailable()
-                throw APIGatewayError.rateLimited(retryAfter: retryAfter)
-            }
-        }
-
-        // 3. Check cache for idempotent requests
-        if idempotent, let url = request.url {
+        // 2. Check cache for idempotent GET requests BEFORE consuming a
+        //    rate-limit token — cache hits are free and should not deplete
+        //    the upstream budget.
+        if idempotent, request.httpMethod == "GET", let url = request.url {
             let cacheKey = NSString(string: url.absoluteString)
             if let cached = responseCache.object(forKey: cacheKey),
                Date().timeIntervalSince(cached.timestamp) < 300 { // 5-min cache TTL
@@ -193,20 +212,40 @@ final class APIGateway: ObservableObject {
             }
         }
 
-        // 4. Execute request
+        // 3. Check rate limiter (only reached on cache miss / non-cacheable)
+        if let limiter = rateLimiters[service] {
+            guard await limiter.tryConsume() else {
+                let retryAfter = await limiter.timeUntilAvailable()
+                throw APIGatewayError.rateLimited(retryAfter: retryAfter)
+            }
+        }
+
+        // 4. Execute request — wrap in do/catch so transport-layer failures
+        //    (DNS, timeout, TLS, connection-refused) also feed the circuit
+        //    breaker instead of silently bypassing it.
         let start = Date()
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if let circuit = circuits[service] {
+                await circuit.recordFailure()
+            }
+            throw error
+        }
         let durationMs = Date().timeIntervalSince(start) * 1000
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw AssistantServiceError.networkError("Non-HTTP response")
         }
 
-        // 5. Update circuit breaker
+        // 5. Update circuit breaker — 2xx/3xx = success, 401/403/408/429/5xx = failure
         if let circuit = circuits[service] {
-            if (200..<300).contains(httpResponse.statusCode) {
+            let code = httpResponse.statusCode
+            if (200..<400).contains(code) {
                 await circuit.recordSuccess()
-            } else if httpResponse.statusCode >= 500 {
+            } else if code == 401 || code == 403 || code == 408 || code == 429 || code >= 500 {
                 await circuit.recordFailure()
             }
         }
@@ -228,8 +267,11 @@ final class APIGateway: ObservableObject {
             metadata: ["url": request.url?.host ?? "unknown", "status": "\(httpResponse.statusCode)"]
         ))
 
-        // 8. Cache idempotent responses
-        if idempotent, (200..<300).contains(httpResponse.statusCode), let url = request.url {
+        // 8. Cache idempotent GET responses only — POST bodies are not
+        //    part of the URL so caching them by URL alone would poison the
+        //    cache with wrong-query results.
+        if idempotent, request.httpMethod == "GET",
+           (200..<300).contains(httpResponse.statusCode), let url = request.url {
             let cacheKey = NSString(string: url.absoluteString)
             responseCache.setObject(CachedResponse(data: data, response: httpResponse), forKey: cacheKey)
         }

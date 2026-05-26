@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Daemon Task Host
 //
@@ -51,6 +54,20 @@ final class DaemonTaskHost: ObservableObject {
     /// updates to subscribed clients. Set by `DaemonServer.start()`.
     var broadcastHandler: ((DaemonNotification) -> Void)?
 
+    /// Thread-safe mirror of the host's current state. Read by the IPC
+    /// server's per-connection threads to answer read-only RPCs (`status`,
+    /// `listTasks`, `taskDetail`, `ping`) WITHOUT bouncing into MainActor.
+    /// See `DaemonStateMirror.swift` for the rationale — short version: the
+    /// daemon's MainActor is also where every autonomous task runs, so a
+    /// status poll that semaphore-bridges to MainActor sits behind the
+    /// active LLM streams. The mirror eliminates that contention.
+    ///
+    /// `nonisolated` because the per-conn IPC threads need to read this
+    /// property without an actor hop. The mirror itself is `@unchecked
+    /// Sendable` and serializes all access through its own NSLock; the
+    /// `let` reference is safe to publish across actors.
+    nonisolated let stateMirror: DaemonStateMirror
+
     /// Persistence file shared across daemon restarts. Atomically rewritten
     /// on every state change.
     private let statePersistence: DaemonStatePersistence
@@ -58,6 +75,13 @@ final class DaemonTaskHost: ObservableObject {
     /// Per-task concurrency cap. The MacBook can only sustain so many
     /// concurrent agent loops without thrashing.
     private let maxConcurrentTasks = 3
+
+    /// Read-only workspace bridge shared across every task this daemon
+    /// runs. Created once at boot; tasks register a
+    /// `DaemonReadOnlyFilesProvider` against it. See the bridge file for
+    /// the safety model — short version: workspace path containment +
+    /// `O_NOFOLLOW` + Credentials deny, no write tools surfaced.
+    let workspaceBridge: DaemonWorkspaceBridge
 
     init(
         settingsStore: BiscuitsSettingsStore? = nil,
@@ -92,9 +116,21 @@ final class DaemonTaskHost: ObservableObject {
         self.resourceGovernor = resourceGovernor
 
         self.statePersistence = DaemonStatePersistence()
+        self.stateMirror = DaemonStateMirror(serverStartTime: serverStartTime)
+
+        // The read-only workspace bridge is built unconditionally so the
+        // tool provider can register against it; if the workspace isn't
+        // configured yet (first boot before the GUI's setup wizard
+        // completes), every tool call returns a clear `workspaceUnavailable`
+        // error. The agent sees one explicit failure rather than a confusing
+        // "tool not found" — much easier for the model to reason about.
+        self.workspaceBridge = DaemonWorkspaceBridge()
 
         // Hydrate any tasks the previous daemon left running before crash/restart.
         rehydrate()
+        // Publish the post-rehydrate state so any subscriber that queries via
+        // the mirror immediately after init gets the right view.
+        republishMirror()
     }
 
     // MARK: - Public surface (called from DaemonServer)
@@ -113,6 +149,7 @@ final class DaemonTaskHost: ObservableObject {
         runningTasks[payload.taskID] = task
         taskOrder.append(payload.taskID)
         persistState()
+        republishMirror()
         broadcast(.taskStateChanged(task.summary))
 
         // Kick the task off in the background. The host stays responsive
@@ -131,6 +168,7 @@ final class DaemonTaskHost: ObservableObject {
         terminalHistory[taskID] = task
         evictTerminalHistoryIfNeeded()
         persistState()
+        republishMirror()
         broadcast(.taskStateChanged(task.summary))
         return true
     }
@@ -144,6 +182,7 @@ final class DaemonTaskHost: ObservableObject {
         runningTasks.removeAll()
         evictTerminalHistoryIfNeeded()
         persistState()
+        republishMirror()
         broadcast(.daemonStateChanged(snapshotStatus()))
     }
 
@@ -155,6 +194,7 @@ final class DaemonTaskHost: ObservableObject {
         for (_, task) in runningTasks {
             task.pause()
         }
+        republishMirror()
         broadcast(.daemonStateChanged(snapshotStatus()))
     }
 
@@ -166,6 +206,7 @@ final class DaemonTaskHost: ObservableObject {
         for (_, task) in runningTasks {
             task.resume()
         }
+        republishMirror()
         broadcast(.daemonStateChanged(snapshotStatus()))
     }
 
@@ -225,6 +266,13 @@ final class DaemonTaskHost: ObservableObject {
     func taskDidChange(_ task: DaemonRunningTask) {
         runningTasks[task.id] = task   // re-publish observers
         persistState()
+        // Patch the mirror with this single task so the IPC server's read
+        // RPCs see the new state immediately. This is the hot path under
+        // streaming model deltas — each token chunk transitions through
+        // `applyLoopState` -> `taskDidChange` -> here. Mirror writes are
+        // O(1) under the lock.
+        stateMirror.upsertTask(summary: task.summary, detail: task.makeDetail())
+        stateMirror.updateStatus(snapshotStatus())
         broadcast(.taskStateChanged(task.summary))
     }
 
@@ -233,6 +281,7 @@ final class DaemonTaskHost: ObservableObject {
         terminalHistory[task.id] = task
         evictTerminalHistoryIfNeeded()
         persistState()
+        republishMirror()
         broadcast(.taskStateChanged(task.summary))
         broadcast(.taskCompleted(taskID: task.id, summary: summary))
     }
@@ -242,8 +291,21 @@ final class DaemonTaskHost: ObservableObject {
         terminalHistory[task.id] = task
         evictTerminalHistoryIfNeeded()
         persistState()
+        republishMirror()
         broadcast(.taskStateChanged(task.summary))
         broadcast(.taskFailed(taskID: task.id, error: error))
+    }
+
+    /// Move a cancelled task from `runningTasks` to `terminalHistory`.
+    /// Mirrors `taskDidComplete`/`taskDidFail` so watchdog-cancelled tasks
+    /// don't leak as permanent zombies in the running set.
+    func taskDidCancel(_ task: DaemonRunningTask) {
+        runningTasks.removeValue(forKey: task.id)
+        terminalHistory[task.id] = task
+        evictTerminalHistoryIfNeeded()
+        persistState()
+        republishMirror()
+        broadcast(.taskStateChanged(task.summary))
     }
 
     func taskDidLog(_ task: DaemonRunningTask, line: String) {
@@ -254,6 +316,20 @@ final class DaemonTaskHost: ObservableObject {
 
     private func broadcast(_ note: DaemonNotification) {
         broadcastHandler?(note)
+    }
+
+    /// Rebuild the entire `DaemonStateMirror` from the live host state.
+    /// Called after any mutation that may have changed multiple tasks at
+    /// once (`submit`, `stopAll`, `pauseAll`, `resumeAll`, terminal-history
+    /// eviction). The hot path is `taskDidChange` which uses the cheaper
+    /// `upsertTask` path; this is the heavy refresh.
+    private func republishMirror() {
+        let summaries = listTaskSummaries()
+        var details: [UUID: DaemonTaskDetail] = [:]
+        for (id, task) in runningTasks { details[id] = task.makeDetail() }
+        for (id, task) in terminalHistory { details[id] = task.makeDetail() }
+        stateMirror.replaceTasks(summaries: summaries, details: details)
+        stateMirror.updateStatus(snapshotStatus())
     }
 
     private func evictTerminalHistoryIfNeeded() {
@@ -429,7 +505,9 @@ final class DaemonRunningTask {
         autonomousLoop?.cancel()
         state = .cancelled
         lastUpdate = Date()
-        host?.taskDidChange(self)
+        // Move from runningTasks to terminalHistory so the task doesn't
+        // leak as a permanent zombie. Mirrors taskDidComplete/taskDidFail.
+        host?.taskDidCancel(self)
     }
 
     func pause() {
@@ -463,14 +541,31 @@ final class DaemonRunningTask {
             return
         }
 
-        // Build per-task assistant service. Daemon mode keeps the tool router
-        // bare — only WebSearchTool is registered, so tasks that need VM/file
-        // access fail early with a clear error rather than silently doing
-        // nothing.
+        // Build per-task assistant service. Daemon mode keeps the tool
+        // router intentionally narrow — no shell, no write/delete/move,
+        // no code execution. The set we surface here is:
+        //
+        //   * `web_search`            — query the web (out-of-process,
+        //                               sandboxed by the search API gateway).
+        //   * `files_list`            — workspace inventory (read-only).
+        //   * `files_read`            — workspace content (read-only,
+        //                               64 KB per-call cap).
+        //   * `files_search`          — workspace text/name search
+        //                               (read-only, 50 result cap).
+        //   * `files_info`            — workspace metadata (read-only).
+        //
+        // The four `files_*` tools are backed by `DaemonWorkspaceBridge`
+        // which inherits the same containment + symlink + Credentials-
+        // deny posture the GUI process uses. See the bridge file's header
+        // for the full safety model. This enables the daemon to do real
+        // research-style autonomous work over the user's workspace
+        // (summarize notes, find decisions, answer "what did I write
+        // about X") without ever reaching for a write tool.
         let toolRouter = AssistantToolRouter(settingsStore: host.settingsStore)
         toolRouter.permissionMatrix = host.permissionMatrix
         toolRouter.eventStore = host.eventStore
         toolRouter.register(WebSearchTool(gateway: host.apiGateway))
+        toolRouter.register(DaemonReadOnlyFilesProvider(bridge: host.workspaceBridge))
 
         let service = AssistantService(
             settingsStore: host.settingsStore,
@@ -555,6 +650,20 @@ final class DaemonRunningTask {
             try await ConversationStore.shared.save(conv)
         } catch {
             log("Save failed: \(error.localizedDescription)")
+        }
+
+        // If the watchdog (or any external caller) already flipped our state
+        // to `.cancelled` while `loop.start(...)` was suspended, respect that
+        // decision instead of overwriting it with `.completed` via the
+        // `default` branch below. Without this short-circuit, a task that
+        // hit its `maxRuntime` cap would be logged as "Task hit maxRuntime —
+        // cancelling" and then immediately reported as a successful
+        // completion to downstream listeners, because the loop's own
+        // `state` typically resolved to `.idle` (which maps to the
+        // `default` → `.completed` branch).
+        if state == .cancelled {
+            host.taskDidChange(self)
+            return
         }
 
         // Decide terminal state based on the loop's final state.
@@ -723,7 +832,18 @@ final class DaemonStatePersistence {
     func save(_ snapshot: DaemonStateSnapshot) {
         do {
             let data = try encoder.encode(snapshot)
-            try data.write(to: fileURL, options: [.atomic])
+            // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112): narrow
+            // daemon state birth mode to 0600. Snapshots hold the full task
+            // payload (user prompt + partial results) for every running daemon
+            // task — same exposure class as AssistantModels and
+            // AutonomousStatePersistence.
+            //
+            // Process-global umask serialisation via UmaskGuard so concurrent
+            // atomic-write callers cannot overlap masks — see UnixSocketTransport.
+            try UmaskGuard.withTight {
+                try data.write(to: fileURL, options: [.atomic])
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
         } catch {
             BiscuitsLog.storage.error("DaemonStatePersistence.save failed: \(error.localizedDescription)")
         }

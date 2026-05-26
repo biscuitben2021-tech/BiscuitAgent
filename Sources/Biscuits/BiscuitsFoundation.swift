@@ -4,14 +4,45 @@ import os.log
 // MARK: - Storage
 
 enum BiscuitsStorage {
+    /// Single source of truth for every subsystem that asks "where do I
+    /// store my JSON/SQLite/blob files?". ~90 call sites across the
+    /// codebase go through here (memory graph, conversations, skills,
+    /// plans, backups, training data, grounding, replays, etc.).
+    ///
+    /// Resolution:
+    ///   1. If the user has picked an AgentOS root → use
+    ///      `<AgentOSRoot>/.biscuits/<name>`. Everything lives inside
+    ///      that one user-visible folder. Deleting it wipes all app state.
+    ///   2. Otherwise fall back to the legacy Application Support path so
+    ///      the app can still function pre-setup (the setup overlay
+    ///      itself needs some storage for UserDefaults migration, etc.).
+    ///
+    /// This is the single change that makes "delete one folder → clean
+    /// slate" actually true for file-based state.
     static func directory(named name: String) -> URL {
-        // Fallback to ~/Library/Application Support if the system call returns empty (sandbox/permission edge case)
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        let base = appSupport.appendingPathComponent("Biscuits", isDirectory: true)
+        let fm = FileManager.default
+        let base: URL
+        if AgentOSPaths.isConfigured {
+            // `.biscuits` prefix makes it hidden in Finder by default,
+            // so the user's AgentOS folder stays visually organized with
+            // just `home/`, `documents/`, `code/`, etc. on top.
+            base = AgentOSPaths.root.appendingPathComponent(".biscuits", isDirectory: true)
+        } else {
+            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            base = appSupport.appendingPathComponent("Biscuits", isDirectory: true)
+        }
         let dir = base.appendingPathComponent(name, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// The .biscuits meta-directory inside the current AgentOS root, when
+    /// configured. Used by the setup migration + the "nuke everything"
+    /// flow. Returns `nil` when unconfigured.
+    static var appDataRoot: URL? {
+        guard AgentOSPaths.isConfigured else { return nil }
+        return AgentOSPaths.root.appendingPathComponent(".biscuits", isDirectory: true)
     }
 
     static func makeEncoder(prettyPrinted: Bool = true) -> JSONEncoder {
@@ -44,6 +75,8 @@ enum BiscuitsLog {
     static let models = Logger(subsystem: "com.biscuits.app", category: "models")
     static let learning = Logger(subsystem: "com.biscuits.app", category: "learning")
     static let autonomous = Logger(subsystem: "com.biscuits.app", category: "autonomous")
+    static let security = Logger(subsystem: "com.biscuits.app", category: "security")
+    static let diagnostics = Logger(subsystem: "com.biscuits.app", category: "diagnostics")
 }
 
 // MARK: - String Helpers

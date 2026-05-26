@@ -29,6 +29,24 @@ final class AgentNetworkBridge: ObservableObject {
     /// Maximum pending messages before oldest are evicted.
     private static let maxPendingMessages = 50
 
+    /// Per-bridge-instance UUID-to-opaque-token mapping for system-prompt
+    /// surfacing. We replace the raw `peer.id.uuidString` in the system
+    /// prompt with short opaque tokens like `peer_001` so a leaked system
+    /// prompt (via prompt injection, log scrape, or training-data export)
+    /// does not disclose the full set of network-peer UUIDs to the agent's
+    /// adversary. The model uses the opaque token; this bridge resolves
+    /// it back to the underlying UUID before calling the manager.
+    ///
+    /// The mapping is built lazily as peers are referenced in the system
+    /// prompt — first reference gets `peer_001`, next gets `peer_002`,
+    /// etc. The order is stable within a bridge instance (it follows
+    /// `systemPromptSection`'s sort by `displayName`) but the tokens
+    /// themselves carry zero semantic meaning, so revealing them doesn't
+    /// leak UUIDs.
+    private var peerTokenForward: [UUID: String] = [:]
+    private var peerTokenReverse: [String: UUID] = [:]
+    private var peerTokenCounter: Int = 0
+
     init(manager: AgentNetworkManager, settingsStore: BiscuitsSettingsStore) {
         self.manager = manager
         self.settingsStore = settingsStore
@@ -37,6 +55,33 @@ final class AgentNetworkBridge: ObservableObject {
         manager.onPeerMessage = { [weak self] _, message in
             self?.handlePeerMessage(message)
         }
+    }
+
+    // MARK: - Opaque peer tokens
+
+    /// Return the opaque token for `peerID`, allocating a new one on first
+    /// reference. Stable across calls within a single bridge lifetime.
+    func opaqueToken(for peerID: UUID) -> String {
+        if let existing = peerTokenForward[peerID] { return existing }
+        peerTokenCounter += 1
+        let token = String(format: "peer_%03d", peerTokenCounter)
+        peerTokenForward[peerID] = token
+        peerTokenReverse[token] = peerID
+        return token
+    }
+
+    /// Resolve an opaque token (or a raw UUID string for backward compat)
+    /// to a UUID. Returns nil when neither form matches a known peer.
+    func resolvePeerToken(_ raw: String) -> UUID? {
+        if let mapped = peerTokenReverse[raw] { return mapped }
+        // Backward compatibility: accept a raw UUID string and verify it
+        // names an active peer. This keeps existing transcripts and any
+        // out-of-band peer references working.
+        if let uuid = UUID(uuidString: raw),
+           manager.peer(for: uuid) != nil {
+            return uuid
+        }
+        return nil
     }
 
     // MARK: - System Prompt Section
@@ -60,10 +105,17 @@ final class AgentNetworkBridge: ObservableObject {
 
         for peer in activePeers.sorted(by: { $0.config.displayName < $1.config.displayName }) {
             let connected = peer.status.isConnected ? "connected" : "disconnected"
+            // Use the opaque token (peer_001, peer_002, …) rather than the
+            // raw UUID. A leaked system prompt should not disclose the
+            // underlying UUID set. The model uses the token; the bridge
+            // resolves it back via `resolvePeerToken`. Existing transcripts
+            // with raw UUIDs continue to work — `resolvePeerToken` accepts
+            // both forms.
+            let token = opaqueToken(for: peer.id)
             section += """
 
             - **\(peer.config.displayName)** (\(peer.config.role.displayName), \(peer.config.platform), \(connected))
-              ID: \(peer.id.uuidString)
+              ID: \(token)
               \(peer.config.role.description)
             """
 

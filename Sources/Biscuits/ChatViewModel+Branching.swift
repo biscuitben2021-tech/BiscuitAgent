@@ -80,6 +80,9 @@ extension ChatViewModel {
 
         let seedMessages = Array(parent.messages.prefix(through: anchorIndex))
         let forkTitle = Self.makeForkTitle(parentTitle: parent.title)
+        // BUG FIX (HIGH): propagate privacy, projectID, and recordedAutonomyLevel
+        // from the parent so forks don't (a) persist incognito content to disk,
+        // (b) orphan from their project, or (c) silently widen autonomy.
         let fork = Conversation(
             id: UUID(),
             title: forkTitle,
@@ -93,7 +96,10 @@ extension ChatViewModel {
             sourcePlatform: parent.sourcePlatform,
             compactedHistory: parent.compactedHistory,
             parentID: parent.id,
-            forkedFromMessageID: messageID
+            forkedFromMessageID: messageID,
+            privacy: parent.privacy,
+            recordedAutonomyLevel: parent.recordedAutonomyLevel,
+            projectID: parent.projectID
         )
 
         // Persist the fork before switching so refreshList() finds it.
@@ -238,12 +244,23 @@ extension ChatViewModel {
             // that have no `contentBefore` (creates) — instead delete them.
             if let store, let bridge {
                 let snaps = store.discardBranch(branch)
+                // BUG FIX (HIGH): walk snapshots in ascending order (oldest first)
+                // so the dedup keeps the EARLIEST snapshot per file — whose
+                // contentBefore reflects the pre-fork state, not a mid-fork edit.
+                let ascending = snaps.reversed()
                 var seen = Set<String>()
-                for snap in snaps where seen.insert(snap.filePath).inserted {
+                for snap in ascending where seen.insert(snap.filePath).inserted {
                     if let before = snap.contentBefore {
                         try? await bridge.writeFile(snap.filePath, content: before)
                     } else {
                         try? await bridge.deleteFile(snap.filePath)
+                    }
+                    // BUG FIX (HIGH): also clean up move destinations. When a
+                    // files_move recorded the destination in metadata, delete the
+                    // destination so the workspace doesn't end up with duplicates.
+                    if snap.operation == "move",
+                       let newPath = snap.metadataValue("newPath") {
+                        try? await bridge.deleteFile(newPath)
                     }
                 }
             }

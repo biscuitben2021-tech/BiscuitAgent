@@ -16,6 +16,22 @@ extension ChatViewModel {
         sourcePlatform: String? = nil,
         approvalDelegate: MCPApprovalDelegate? = nil
     ) async throws -> Conversation {
+        // BUG FIX (HIGH): reject concurrent platform sends while a turn is
+        // in-flight. The regular send() path has this guard; without it, two
+        // simultaneous sends (platform + user, or two gateway messages) share
+        // mutable per-turn state on AssistantService and clobber each other.
+        guard !isProcessing else {
+            throw NSError(domain: "BiscuitsGateway", code: 429,
+                          userInfo: [NSLocalizedDescriptionKey: "An agent turn is already in progress. Try again shortly."])
+        }
+
+        // BUG FIX (HIGH): reject empty/whitespace-only messages to avoid
+        // wasting API budget on a guaranteed-useless model call.
+        guard !text.trimmedBiscuitsValue.isEmpty else {
+            throw NSError(domain: "BiscuitsGateway", code: 400,
+                          userInfo: [NSLocalizedDescriptionKey: "Empty message."])
+        }
+
         // Load or create conversation
         var conv = await conversationStore.load(id: conversationID)
             ?? Conversation(id: conversationID, profileID: settingsStore.activeProfileID, sourcePlatform: sourcePlatform)
@@ -48,8 +64,13 @@ extension ChatViewModel {
             }
         }
 
-        // Run the agent pipeline (same as send() but without UI binding)
-        try await assistantService.send(userText: text, conversation: &conv)
+        // Run the agent pipeline (same as send() but without UI binding).
+        // BUG FIX (HIGH): pass `.toolResult` provenance so platform-originated
+        // messages cannot trigger the credentials unlock flow. The default
+        // `.userChat` provenance would grant remote Telegram/Slack/Discord/
+        // WhatsApp messages the same credentials authority as local chat input,
+        // defeating the InputProvenance security gate.
+        try await assistantService.send(userText: text, conversation: &conv, provenance: .toolResult)
 
         // Persist
         try await conversationStore.save(conv)

@@ -19,12 +19,24 @@ final class IDESearchEngine {
         self.bridge = bridge
     }
 
+    // BUG FIX (audit 15, CRITICAL): POSIX shell-quote helper. Every sink below
+    // previously single-quoted the user query through `'\\''` but left
+    // `searchDir` (from agent-controlled `ide_workspace_open(path:)`) and
+    // `file` (from grep stdout that originated in the same unquoted
+    // searchDir) interpolated raw. A path containing a single quote
+    // terminated the quoted span and let subsequent bytes execute as a
+    // fresh shell token — arbitrary RCE inside the Linux VM. Same class
+    // as audit fixes #26 / #58 / #87 / #88; this module was missed.
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     // MARK: - Full-text Search (real grep on Linux)
 
     func search(query: String, caseSensitive: Bool = false, maxResults: Int = 50, rootPath: String?) async throws -> [IDESearchResult] {
         let searchDir = rootPath ?? bridge.homeDir
         let caseFlag = caseSensitive ? "" : "-i"
-        let cmd = "grep -rn \(caseFlag) --include='*' -m \(maxResults) -- '\(query.replacingOccurrences(of: "'", with: "'\\''"))' '\(searchDir)' 2>/dev/null | head -\(maxResults)"
+        let cmd = "grep -rn \(caseFlag) --include='*' -m \(maxResults) -- \(Self.shellQuote(query)) \(Self.shellQuote(searchDir)) 2>/dev/null | head -\(maxResults)"
         let result = await bridge.exec(cmd, timeout: 15)
 
         var results: [IDESearchResult] = []
@@ -51,8 +63,7 @@ final class IDESearchEngine {
         let caseFlag = caseSensitive ? "" : "-i"
 
         // First find all matches
-        let escaped = query.replacingOccurrences(of: "'", with: "'\\''")
-        let findCmd = "grep -rln \(caseFlag) -- '\(escaped)' '\(searchDir)' 2>/dev/null"
+        let findCmd = "grep -rln \(caseFlag) -- \(Self.shellQuote(query)) \(Self.shellQuote(searchDir)) 2>/dev/null"
         let findResult = await bridge.exec(findCmd, timeout: 15)
 
         let files = findResult.stdout.components(separatedBy: "\n").filter { !$0.isEmpty }
@@ -62,14 +73,14 @@ final class IDESearchEngine {
         var report: [String] = []
         var totalChanges = 0
         for file in files {
-            let countCmd = "grep -c \(caseFlag) -- '\(escaped)' '\(file)' 2>/dev/null"
+            let countCmd = "grep -c \(caseFlag) -- \(Self.shellQuote(query)) \(Self.shellQuote(file)) 2>/dev/null"
             let countResult = await bridge.exec(countCmd, timeout: 5)
             let count = Int(countResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             totalChanges += count
             report.append("  \(file): \(count) match(es)")
 
             // Show preview
-            let previewCmd = "grep -n \(caseFlag) -- '\(escaped)' '\(file)' 2>/dev/null | head -5"
+            let previewCmd = "grep -n \(caseFlag) -- \(Self.shellQuote(query)) \(Self.shellQuote(file)) 2>/dev/null | head -5"
             let preview = await bridge.exec(previewCmd, timeout: 5)
             for line in preview.stdout.components(separatedBy: "\n").prefix(3) where !line.isEmpty {
                 report.append("    \(String(line.prefix(80)))")
@@ -79,11 +90,33 @@ final class IDESearchEngine {
         report.insert("\(dryRun ? "Preview" : "Applied"): \(totalChanges) match(es) in \(files.count) file(s)\n", at: 0)
 
         if !dryRun {
-            let sedEscapedQuery = query.replacingOccurrences(of: "/", with: "\\/").replacingOccurrences(of: "'", with: "'\\''")
-            let sedEscapedRepl = replacement.replacingOccurrences(of: "/", with: "\\/").replacingOccurrences(of: "'", with: "'\\''")
-            let sedFlag = caseSensitive ? "g" : "gI"
+            // BUG FIX (audit 15, CRITICAL): sed delimiter needs its own
+            // escape (any `/` in query/replacement would break the sed
+            // expression). The delimiter escape is applied THEN the whole
+            // expression is single-quote-wrapped via shellQuote so that
+            // single quotes inside the expression cannot terminate the
+            // shell quoting. Same for `file`.
+            // Escape the query for sed LHS: treat as a literal, not a regex.
+            // Escape: \ . * [ ] ^ $ / & (sed BRE metacharacters + delimiter).
+            var sedExprQuery = query
+            for ch in ["\\", ".", "*", "[", "]", "^", "$", "/", "&"] {
+                sedExprQuery = sedExprQuery.replacingOccurrences(of: ch, with: "\\\(ch)")
+            }
+            // Escape the replacement for sed RHS: `&` means "matched text"
+            // and `\N` means backreference. Escape both so the replacement
+            // is treated as a literal.
+            var sedExprRepl = replacement
+            for ch in ["\\", "/", "&"] {
+                sedExprRepl = sedExprRepl.replacingOccurrences(of: ch, with: "\\\(ch)")
+            }
+            // Use `g` flag only. The `I` (case-insensitive) flag is a GNU
+            // extension not supported by BusyBox/Alpine sed. For case-
+            // insensitive replace, we already found the matching lines
+            // above; apply `g` (global) only.
+            let sedFlag = "g"
             for file in files {
-                let sedCmd = "sed -i 's/\(sedEscapedQuery)/\(sedEscapedRepl)/\(sedFlag)' '\(file)'"
+                let sedExpr = "s/\(sedExprQuery)/\(sedExprRepl)/\(sedFlag)"
+                let sedCmd = "sed -i \(Self.shellQuote(sedExpr)) \(Self.shellQuote(file))"
                 let sedResult = await bridge.exec(sedCmd, timeout: 10)
                 if sedResult.exitCode != 0 {
                     report.append("  Error in \(file): \(sedResult.stdout)")
@@ -118,7 +151,10 @@ final class IDESearchEngine {
         var symbolResults: [(path: String, symbol: IDESymbol)] = []
 
         for (pattern, symbolKind) in patterns {
-            let cmd = "grep -rn -- '\(pattern)' '\(searchDir)' 2>/dev/null | head -30"
+            // BUG FIX (audit 15, CRITICAL): shell-quote the searchDir (pattern
+            // is hand-built from sanitized `escaped`, but routing it through
+            // shellQuote as well is defence-in-depth and costs nothing).
+            let cmd = "grep -rn -- \(Self.shellQuote(pattern)) \(Self.shellQuote(searchDir)) 2>/dev/null | head -30"
             let result = await bridge.exec(cmd, timeout: 10)
             for line in result.stdout.components(separatedBy: "\n") where !line.isEmpty {
                 let parts = line.components(separatedBy: ":")

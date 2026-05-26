@@ -37,22 +37,35 @@ struct EditSnapshot: Identifiable, Codable, Equatable, FetchableRecord, Persista
         metadata: [String: String]? = nil,
         conversationID: String? = nil,
         sequenceNum: Int,
-        branch: String? = nil
+        branch: String? = nil,
+        timestamp: Date = Date()
     ) {
         self.id = UUID().uuidString
         self.filePath = filePath
         self.operation = operation
         self.toolName = toolName
         self.appID = appID
-        // Skip content for files > 256KB
-        self.contentBefore = contentBefore.flatMap { $0.count <= 262_144 ? $0 : nil }
-        self.contentAfter = contentAfter.flatMap { $0.count <= 262_144 ? $0 : nil }
+        // Cap content for files > 256KB. Without content, revert is not
+        // possible for large files. Log so the user sees it in diagnostics.
+        let maxSnapshotSize = 262_144
+        if let cb = contentBefore, cb.count > maxSnapshotSize {
+            BiscuitsLog.storage.warning("EditSnapshotStore: contentBefore truncated for \(filePath) (\(cb.count) bytes > \(maxSnapshotSize)); revert unavailable")
+            self.contentBefore = nil
+        } else {
+            self.contentBefore = contentBefore
+        }
+        if let ca = contentAfter, ca.count > maxSnapshotSize {
+            BiscuitsLog.storage.warning("EditSnapshotStore: contentAfter truncated for \(filePath) (\(ca.count) bytes > \(maxSnapshotSize)); revert unavailable")
+            self.contentAfter = nil
+        } else {
+            self.contentAfter = contentAfter
+        }
         if let metadata {
             self.metadata = try? String(data: JSONEncoder().encode(metadata), encoding: .utf8)
         } else {
             self.metadata = nil
         }
-        self.timestamp = Date()
+        self.timestamp = timestamp
         self.conversationID = conversationID
         self.sequenceNum = sequenceNum
         self.branch = branch
@@ -131,8 +144,31 @@ struct EditSnapshot: Identifiable, Codable, Equatable, FetchableRecord, Persista
 // MARK: - Edit Snapshot Store
 
 /// Persists and queries edit snapshots. Thread-safe via GRDB connection pool.
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - `database: AgentDatabase?` is `let`, and `AgentDatabase.dbPool` is
+//    GRDB's `DatabasePool` which is documented as thread-safe — every
+//    GRDB read/write closure runs on a managed serial queue internally.
+//  - The only mutable state on this class — `lastIssuedSeq` — is read
+//    and written exclusively inside `nextSequenceNum()`, which acquires
+//    `sequenceLock` before touching it.
+// All mutation is gated through the private `sequenceLock: NSLock` and
+// GRDB's internal `DatabasePool` synchronization.
+// Conversion to `actor` was considered but rejected: `EditSnapshotCapture`
+// (a `@MainActor`-isolated wrapper used after every IDE/Notes/Files
+// mutation) calls `record()` and `nextSequenceNum()` synchronously to
+// keep the post-mutation tool-result path off the async cooperative
+// thread pool. Making the store an actor would force every call site to
+// `await` and add hop latency to every file-write tool path.
 final class EditSnapshotStore: @unchecked Sendable {
     private let database: AgentDatabase?
+
+    /// Serializes `nextSequenceNum()` across concurrent tool calls so two
+    /// callers can't read the same DB MAX and both mint the same sequence
+    /// number. The in-memory high-water mark is consulted alongside the DB
+    /// read so a reserved-but-not-yet-inserted value is still reflected.
+    private let sequenceLock = NSLock()
+    private var lastIssuedSeq: Int = 0
 
     init(database: AgentDatabase?) {
         self.database = database
@@ -174,6 +210,21 @@ final class EditSnapshotStore: @unchecked Sendable {
         return (try? database.dbPool.read { db in
             try EditSnapshot
                 .filter(Column("filePath") == path)
+                .order(Column("sequenceNum").desc)
+                .limit(limit)
+                .fetchAll(db)
+        }) ?? []
+    }
+
+    /// Snapshots produced while a specific chat conversation was active.
+    /// This powers the chat-level Change Control timeline: every write-capable
+    /// tool records through `EditSnapshotCapture`, which stamps the active
+    /// conversation ID onto new snapshots.
+    func snapshots(forConversation conversationID: String, limit: Int = 500) -> [EditSnapshot] {
+        guard let database else { return [] }
+        return (try? database.dbPool.read { db in
+            try EditSnapshot
+                .filter(Column("conversationID") == conversationID)
                 .order(Column("sequenceNum").desc)
                 .limit(limit)
                 .fetchAll(db)
@@ -315,10 +366,30 @@ final class EditSnapshotStore: @unchecked Sendable {
     }
 
     func nextSequenceNum() -> Int {
-        guard let database else { return 1 }
-        let maxSeq = try? database.dbPool.read { db in
-            try Int.fetchOne(db, sql: "SELECT MAX(sequenceNum) FROM edit_snapshots")
+        sequenceLock.lock()
+        defer { sequenceLock.unlock() }
+        guard let database else {
+            lastIssuedSeq += 1
+            return lastIssuedSeq
         }
-        return (maxSeq ?? 0) + 1
+        let dbMax: Int
+        do {
+            dbMax = try database.dbPool.read { db in
+                try Int.fetchOne(db, sql: "SELECT MAX(sequenceNum) FROM edit_snapshots") ?? 0
+            }
+        } catch {
+            BiscuitsLog.storage.warning("EditSnapshotStore: nextSequenceNum DB read failed: \(error.localizedDescription)")
+            // Fall back to lastIssuedSeq only — avoids resetting to 0
+            // which would issue duplicate sequence numbers.
+            lastIssuedSeq += 1
+            return lastIssuedSeq
+        }
+        // Max of DB and any in-memory reservations that haven't been committed
+        // yet. Prevents two concurrent tool calls from both reading the same
+        // MAX and inserting duplicate sequenceNum rows, which would corrupt
+        // revert/replay ordering.
+        let next = max(dbMax, lastIssuedSeq) + 1
+        lastIssuedSeq = next
+        return next
     }
 }

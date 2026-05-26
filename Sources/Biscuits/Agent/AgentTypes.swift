@@ -81,15 +81,48 @@ enum ToolJSON: CustomStringConvertible, Equatable {
     case array([ToolJSON])
     case object([String: ToolJSON])
 
+    /// Escape a string value per RFC 8259 §7 for safe JSON embedding.
+    private static func jsonEscape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count + 2)
+        for ch in s.unicodeScalars {
+            switch ch {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            default:
+                if ch.value < 0x20 {
+                    out += String(format: "\\u%04x", ch.value)
+                } else {
+                    out += String(ch)
+                }
+            }
+        }
+        return out
+    }
+
     var description: String {
         switch self {
-        case .string(let s): return "\"\(s)\""
-        case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(n)) : String(n)
+        case .string(let s): return "\"\(Self.jsonEscape(s))\""
+        case .number(let n):
+            // BUG FIX: `Int(n)` traps on NaN, Infinity, and any value outside
+            // Int's representable range. A `.number(.nan)` arriving from a
+            // malformed model response would crash the whole render path.
+            // Fall back to `String(n)` for those cases; only emit an integer
+            // form when `n` is a whole number inside Int's range.
+            guard n.isFinite else { return String(n) } // "nan" / "inf" / "-inf"
+            if n.truncatingRemainder(dividingBy: 1) == 0,
+               let i = Int(exactly: n) {
+                return String(i)
+            }
+            return String(n)
         case .bool(let b): return b ? "true" : "false"
         case .null: return "null"
         case .array(let a): return "[\(a.map(\.description).joined(separator: ", "))]"
         case .object(let o):
-            let pairs = o.sorted(by: { $0.key < $1.key }).map { "\"\($0.key)\": \($0.value.description)" }
+            let pairs = o.sorted(by: { $0.key < $1.key }).map { "\"\(Self.jsonEscape($0.key))\": \($0.value.description)" }
             return "{\(pairs.joined(separator: ", "))}"
         }
     }

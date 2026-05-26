@@ -88,6 +88,10 @@ final class ProcessKeepAlive: Sendable {
         )
 
         if systemResult != kIOReturnSuccess {
+            // Reset to null — IOKit leaves the out-parameter in an undefined
+            // state on failure, which would poison subsequent guard checks
+            // and cause IOPMAssertionRelease to be called on a garbage ID.
+            systemSleepAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
             BiscuitsLog.autonomous.error(
                 "ProcessKeepAlive: failed to create system sleep assertion (IOReturn: \(systemResult))"
             )
@@ -146,6 +150,10 @@ final class ProcessKeepAlive: Sendable {
         )
 
         if displayResult != kIOReturnSuccess {
+            // Reset to null — IOKit leaves the out-parameter undefined on
+            // failure. Without this, releaseDisplaySleepAssertion and deinit
+            // would call IOPMAssertionRelease on a garbage ID.
+            displaySleepAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
             BiscuitsLog.autonomous.error(
                 "ProcessKeepAlive: failed to create display sleep assertion (IOReturn: \(displayResult))"
             )

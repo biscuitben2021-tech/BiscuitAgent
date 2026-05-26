@@ -1,6 +1,20 @@
 import SwiftUI
 import CoreGraphics
 
+// BUG FIX: cap agent-supplied label/note strings to keep TextKit from
+// measuring 1 MB inputs inside small SwiftUI Text frames (chat-anti-pattern
+// #5 in the project guardrails). `.lineLimit(1)` truncates the rendered glyphs but does
+// NOT bound the measurement; we have to truncate the input.
+private func clampLabel(_ s: String) -> String {
+    // BUG FIX (off-by-one): see clampChartLabel.
+    if s.count <= VizLimits.maxLabelChars { return s }
+    let keep = max(0, VizLimits.maxLabelChars - 1)
+    return String(s.prefix(keep)) + "…"
+}
+private func clampLabel(_ s: String?) -> String? {
+    s.map(clampLabel)
+}
+
 // MARK: - Shared diagram card
 
 /// Same visual chrome as `VizChartCard` but with the drawing surface as a
@@ -19,7 +33,7 @@ private struct VizDiagramCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !title.isEmpty {
-                Text(title)
+                Text(clampLabel(title))
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(.black)
             }
@@ -41,11 +55,17 @@ struct VizMindMapView: View {
     var body: some View {
         VizDiagramCard(title: title, size: canvas) {
             let nodes = RadialLayout.layout(root: root, canvas: canvas)
+            // BUG FIX (O(n²) parent lookup): the previous implementation
+            // ran `nodes.first(where: { $0.id == node.parentID })` for every
+            // child node inside the Canvas closure, producing O(n²)
+            // comparisons EVERY redraw. Build an id-keyed map outside the
+            // closure so parent lookup is O(1) per edge.
+            let byID: [Int: LaidOutNode] = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
             ZStack {
                 // Edges
                 Canvas { ctx, _ in
                     for node in nodes where node.parentID != nil {
-                        guard let parent = nodes.first(where: { $0.id == node.parentID }) else { continue }
+                        guard let parentID = node.parentID, let parent = byID[parentID] else { continue }
                         var path = Path()
                         path.move(to: parent.position)
                         path.addLine(to: node.position)
@@ -65,13 +85,13 @@ struct VizMindMapView: View {
     private func nodeBubble(_ node: LaidOutNode) -> some View {
         let color = VizPalette.resolve(hex: node.colorHex, fallbackIndex: node.level)
         VStack(spacing: 2) {
-            Text(node.label)
+            Text(clampLabel(node.label))
                 .font(.system(size: node.level == 0 ? 16 : 12, weight: node.level == 0 ? .bold : .medium))
                 .foregroundColor(.white)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
             if let note = node.note, !note.isEmpty {
-                Text(note)
+                Text(clampLabel(note))
                     .font(.system(size: 9))
                     .foregroundColor(.white.opacity(0.8))
                     .lineLimit(1)
@@ -133,9 +153,13 @@ struct VizFlowchartView: View {
 
     @ViewBuilder
     private func nodeBox(_ node: VizGraphNode) -> some View {
-        let colorIndex = abs(node.category?.hashValue ?? node.id.hashValue) % VizPalette.colors.count
+        // BUG FIX: abs(Int.min) traps. hashValue can be Int.min. Use `&-` /
+        // mask with positive modulus instead. `Int.max` mask is always
+        // non-negative.
+        let rawHash = node.category?.hashValue ?? node.id.hashValue
+        let colorIndex = (rawHash & Int.max) % VizPalette.colors.count
         let color = VizPalette.resolve(hex: node.colorHex, fallbackIndex: colorIndex)
-        Text(node.label)
+        Text(clampLabel(node.label))
             .font(.system(size: 12, weight: .medium))
             .foregroundColor(.white)
             .multilineTextAlignment(.center)
@@ -179,11 +203,13 @@ struct VizOrgChartView: View {
     var body: some View {
         VizDiagramCard(title: title, size: canvas) {
             let nodes = TreeLayout.layoutTopDown(root: root, canvas: canvas)
+            // BUG FIX (O(n²) parent lookup): see VizMindMapView.body.
+            let byID: [Int: LaidOutNode] = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
             ZStack {
                 // Edges — parent bottom to child top
                 Canvas { ctx, _ in
                     for node in nodes where node.parentID != nil {
-                        guard let parent = nodes.first(where: { $0.id == node.parentID }) else { continue }
+                        guard let parentID = node.parentID, let parent = byID[parentID] else { continue }
                         var path = Path()
                         path.move(to: CGPoint(x: parent.position.x, y: parent.position.y + 18))
                         let midY = (parent.position.y + node.position.y) / 2
@@ -205,12 +231,12 @@ struct VizOrgChartView: View {
     private func orgBox(_ node: LaidOutNode) -> some View {
         let color = VizPalette.resolve(hex: node.colorHex, fallbackIndex: node.level)
         VStack(spacing: 2) {
-            Text(node.label)
+            Text(clampLabel(node.label))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)
             if let note = node.note {
-                Text(note)
+                Text(clampLabel(note))
                     .font(.system(size: 9))
                     .foregroundColor(.white.opacity(0.85))
                     .lineLimit(1)
@@ -236,10 +262,12 @@ struct VizTreeView: View {
     var body: some View {
         VizDiagramCard(title: title, size: canvas) {
             let nodes = TreeLayout.layoutLeftRight(root: root, canvas: canvas)
+            // BUG FIX (O(n²) parent lookup): see VizMindMapView.body.
+            let byID: [Int: LaidOutNode] = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
             ZStack {
                 Canvas { ctx, _ in
                     for node in nodes where node.parentID != nil {
-                        guard let parent = nodes.first(where: { $0.id == node.parentID }) else { continue }
+                        guard let parentID = node.parentID, let parent = byID[parentID] else { continue }
                         var path = Path()
                         path.move(to: CGPoint(x: parent.position.x + 40, y: parent.position.y))
                         let midX = (parent.position.x + node.position.x) / 2
@@ -262,7 +290,7 @@ struct VizTreeView: View {
             Image(systemName: node.childIDs.isEmpty ? "doc.text" : "folder.fill")
                 .font(.system(size: 10))
                 .foregroundColor(node.childIDs.isEmpty ? .gray : VizPalette.color(at: 0))
-            Text(node.label)
+            Text(clampLabel(node.label))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(.black)
         }
@@ -328,15 +356,15 @@ struct VizTimelineView: View {
     private func eventCard(_ event: VizTimelineEvent, index: Int) -> some View {
         let color = VizPalette.resolve(hex: event.colorHex, fallbackIndex: index)
         VStack(alignment: .leading, spacing: 2) {
-            Text(event.title)
+            Text(clampLabel(event.title))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)
-            Text(event.date)
+            Text(clampLabel(event.date))
                 .font(.system(size: 9))
                 .foregroundColor(.white.opacity(0.8))
             if let desc = event.description, !desc.isEmpty {
-                Text(desc)
+                Text(clampLabel(desc))
                     .font(.system(size: 9))
                     .foregroundColor(.white.opacity(0.85))
                     .lineLimit(2)
@@ -377,10 +405,10 @@ struct VizVennView: View {
                 ForEach(Array(sets.enumerated()), id: \.offset) { i, region in
                     let pos = positions[i]
                     VStack(spacing: 2) {
-                        Text(region.label)
+                        Text(clampLabel(region.label))
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.black)
-                        Text(region.items.prefix(4).joined(separator: ", "))
+                        Text(clampLabel(region.items.prefix(4).map(clampLabel).joined(separator: ", ")))
                             .font(.system(size: 9))
                             .foregroundColor(.black.opacity(0.7))
                             .multilineTextAlignment(.center)
@@ -391,7 +419,7 @@ struct VizVennView: View {
                 }
                 // Intersection label
                 if let intersection = data.intersection, !intersection.isEmpty {
-                    Text(intersection.prefix(3).joined(separator: ", "))
+                    Text(clampLabel(intersection.prefix(3).map(clampLabel).joined(separator: ", ")))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.black)
                         .padding(4)
@@ -447,16 +475,31 @@ struct VizSankeyView: View {
                         let c1 = CGPoint(x: (start.x + end.x) / 2, y: start.y)
                         let c2 = CGPoint(x: (start.x + end.x) / 2, y: end.y)
                         path.addCurve(to: end, control1: c1, control2: c2)
-                        let thickness = CGFloat(max(2, (edge.weight ?? 1) * 2))
+                        // BUG FIX: clamp thickness — an agent-supplied
+                        // weight of NaN/Infinity would propagate into the
+                        // stroke lineWidth and crash CoreGraphics. Also cap
+                        // upper bound so an enormous weight doesn't draw a
+                        // 1,000pt-wide stroke that obscures the diagram.
+                        // BUG FIX (negative weights silently floor):
+                        // previously a negative weight clamped to the floor
+                        // (2pt), indistinguishable from a small positive
+                        // weight. Take absolute value before clamping so
+                        // the magnitude of a negative flow is at least
+                        // visualised even if its direction is lost.
+                        let parsedWeight = (edge.weight ?? 1).isFinite ? (edge.weight ?? 1) : 1
+                        let rawWeight = abs(parsedWeight)
+                        let thickness = CGFloat(min(40, max(2, rawWeight * 2)))
                         ctx.stroke(path, with: .color(.gray.opacity(0.35)), lineWidth: thickness)
                     }
                 }
                 // Nodes
                 ForEach(graph.nodes) { node in
                     if let frame = layout.nodeFrames[node.id] {
-                        let colorIdx = abs(node.category?.hashValue ?? node.id.hashValue) % VizPalette.colors.count
+                        // BUG FIX: abs(Int.min) traps; mask is safe.
+                        let rawHash = node.category?.hashValue ?? node.id.hashValue
+                        let colorIdx = (rawHash & Int.max) % VizPalette.colors.count
                         let color = VizPalette.resolve(hex: node.colorHex, fallbackIndex: colorIdx)
-                        Text(node.label)
+                        Text(clampLabel(node.label))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.white)
                             .lineLimit(2)
@@ -495,9 +538,11 @@ struct VizNetworkView: View {
                 }
                 ForEach(graph.nodes) { node in
                     if let pos = laid.positions[node.id] {
-                        let colorIdx = abs(node.category?.hashValue ?? node.id.hashValue) % VizPalette.colors.count
+                        // BUG FIX: abs(Int.min) traps; mask is safe.
+                        let rawHash = node.category?.hashValue ?? node.id.hashValue
+                        let colorIdx = (rawHash & Int.max) % VizPalette.colors.count
                         let color = VizPalette.resolve(hex: node.colorHex, fallbackIndex: colorIdx)
-                        Text(node.label)
+                        Text(clampLabel(node.label))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.white)
                             .padding(.horizontal, 6)
@@ -547,7 +592,7 @@ struct VizGanttView: View {
                 ForEach(Array(data.tasks.enumerated()), id: \.offset) { idx, task in
                     if let frame = barFrames[task.name] {
                         HStack {
-                            Text(task.name)
+                            Text(clampLabel(task.name))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.black)
                                 .lineLimit(1)
@@ -576,6 +621,14 @@ struct VizGanttView: View {
     private func buildLayout() -> (Timeline, [String: CGRect]) {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
+        // BUG FIX (locale-dependent parsing): without a fixed locale,
+        // DateFormatter falls back to the user's locale. In Persian /
+        // Buddhist / Japanese-era locales the Gregorian `2024-05-18`
+        // either fails to parse or gets misinterpreted, silently dropping
+        // tasks from the Gantt chart. Pin to en_US_POSIX + Gregorian.
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(identifier: "UTC")
         let dates = data.tasks.compactMap { task -> (Date, Date, String)? in
             guard let s = formatter.date(from: task.start), let e = formatter.date(from: task.end) else { return nil }
             return (s, e, task.name)

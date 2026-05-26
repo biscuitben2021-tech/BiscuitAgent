@@ -1,0 +1,20 @@
+{
+  "name": "network-diagnostic-mcp",
+  "version": "1.0.0",
+  "description": "Network operations toolkit: ping/traceroute/DNS/whois/port-check/HTTP probe/TLS inspect/public IP/subnet calc. SSRF-safe outbound, POSIX argv shelling.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "network-diagnostic-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "license": "MIT"
+}

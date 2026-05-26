@@ -18,6 +18,16 @@ final class SkillEngine: AgentToolProvider {
     private let router: IntelligentToolRouter
     private let database: AgentDatabase?
 
+    /// Called after deploying a skill to invalidate the AssistantToolRouter
+    /// definition cache so newly deployed skills appear in the LLM tool catalog.
+    /// Wired by IntelligenceBootstrap after registration.
+    var onDefinitionCacheInvalidation: (() -> Void)?
+
+    /// Called after each direct LLM call in executeWithSkill / gradeAssertions
+    /// so CostGovernor can track tokens/cost that would otherwise be invisible.
+    /// Receives (inputTokens, outputTokens, estimatedCostUSD).
+    var onSkillLLMUsage: ((_ inputTokens: Int, _ outputTokens: Int, _ estimatedCost: Double) -> Void)?
+
     /// Currently loaded skill manifests (in-memory cache).
     private var loadedSkills: [String: SkillManifest] = [:]  // id -> manifest
 
@@ -407,6 +417,11 @@ final class SkillEngine: AgentToolProvider {
             BiscuitsLog.learning.info("Embedded skill '\(manifest.name)' in vector store")
         }
 
+        // Invalidate the AssistantToolRouter definition cache so the new
+        // skill's tool definition appears in the LLM catalog immediately,
+        // not only after an unrelated cache-bust event.
+        onDefinitionCacheInvalidation?()
+
         BiscuitsLog.assistant.info("Deployed skill: \(manifest.name) v\(manifest.version)")
     }
 
@@ -460,12 +475,22 @@ final class SkillEngine: AgentToolProvider {
         }
         httpRequest.httpBody = try JSONSerialization.data(withJSONObject: reqBody)
 
+        // SSRF: settings-derived host (LLM provider URL). See audit table in
+        // SSRFGuardedFetcher.swift.
         let (data, resp) = try await URLSession.shared.data(for: httpRequest)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw AssistantServiceError.apiError("Skill execution LLM call failed")
         }
 
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+
+        // Report usage to CostGovernor so per-skill LLM calls are tracked
+        // against conversation / daily / monthly caps.
+        if let usage = json?["usage"] as? [String: Any] {
+            let inputTokens = (usage["input_tokens"] as? Int) ?? (usage["prompt_tokens"] as? Int) ?? 0
+            let outputTokens = (usage["output_tokens"] as? Int) ?? (usage["completion_tokens"] as? Int) ?? 0
+            onSkillLLMUsage?(inputTokens, outputTokens, 0)
+        }
         if settings.modelProvider.usesAnthropicAPI {
             if let c = json?["content"] as? [[String: Any]], let t = c.first?["text"] as? String { return t }
         } else {

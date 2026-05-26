@@ -40,10 +40,11 @@ actor TriggerEngine {
     func start(interval: TimeInterval = 60) {
         guard !isRunning else { return }
         isRunning = true
+        let safeInterval = interval.isFinite && interval > 0 ? interval : 60
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.evaluateAllTriggers()
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(safeInterval * 1_000_000_000))
             }
         }
         BiscuitsLog.assistant.info("Trigger engine started (interval: \(Int(interval))s)")
@@ -128,22 +129,43 @@ actor TriggerEngine {
         guard parts.count == 5 else { return false }
 
         let now = Calendar.current.dateComponents([.minute, .hour, .day, .month, .weekday], from: Date())
+        // BUG FIX: Calendar.weekday is 1=Sunday..7=Saturday, but standard cron
+        // uses 0=Sunday..6=Saturday (7 is also Sunday). Convert before matching
+        // so `0 9 * * 1` (every Monday at 9am) actually fires on Monday.
+        let cronWeekday: Int? = now.weekday.map { ($0 - 1 + 7) % 7 }
         let checks: [(String, Int?)] = [
             (parts[0], now.minute),
             (parts[1], now.hour),
             (parts[2], now.day),
             (parts[3], now.month),
-            (parts[4], now.weekday)
+            (parts[4], cronWeekday)
         ]
 
-        return checks.allSatisfy { pattern, value in
+        // Index 4 is the weekday field; cron accepts 7 as an alias for Sunday(0).
+        return checks.enumerated().allSatisfy { idx, pair in
+            let (pattern, value) = pair
             guard let value else { return false }
             if pattern == "*" { return true }
-            if let num = Int(pattern) { return num == value }
+            if let num = Int(pattern) {
+                // BUG FIX: cron weekday field treats 7 as Sunday (alias for 0).
+                let normalizedNum = (idx == 4 && num == 7) ? 0 : num
+                return normalizedNum == value
+            }
             // Handle ranges like "1-5"
             if pattern.contains("-") {
                 let range = pattern.split(separator: "-").compactMap { Int($0) }
-                if range.count == 2 { return value >= range[0] && value <= range[1] }
+                if range.count == 2 {
+                    var lo = min(range[0], range[1])
+                    var hi = max(range[0], range[1])
+                    // For weekday field (idx==4), treat 7 as Sunday alias (0).
+                    if idx == 4 && hi == 7 {
+                        // A range ending at 7 (Sunday alias) also matches value==0.
+                        if value == 0 { return true }
+                        hi = 6
+                    }
+                    if idx == 4 && lo == 7 { lo = 0 }
+                    return value >= lo && value <= hi
+                }
             }
             // Handle steps like "*/5"
             if pattern.hasPrefix("*/"), let step = Int(pattern.dropFirst(2)) {
@@ -259,6 +281,51 @@ actor TriggerEngine {
 
         case .realAction:
             if let toolName = action.toolName, let router = toolRouter {
+                // BUG FIX: Defense-in-depth permission check. Background-fired
+                // triggers have no user-confirmation UI and don't set the routine
+                // execution policy, so `router.execute()` would only reject
+                // `.blocked` tools and silently auto-run `.confirm` /
+                // `.restricted` tools (place_order, physical_mail_send, etc.).
+                // Refuse anything stricter than `.auto` here so a stored trigger
+                // (which can be created by the agent under prompt-injection)
+                // cannot fire spending / mailing / appointment tools without
+                // explicit user approval. Reject credentials-gated tools
+                // unconditionally — background-fired actions can never satisfy
+                // the userChat provenance gate inside the router.
+                if AssistantToolRouter.isCredentialsGatedTool(toolName) {
+                    BiscuitsLog.security.warning("Trigger '\(trigger.name)' rejected: credentials-gated tool '\(toolName)' cannot run from background trigger")
+                    eventStore?.log(AgentEvent(
+                        type: .triggerFired,
+                        level: .userFacing,
+                        toolName: trigger.name,
+                        outputStatus: false,
+                        metadata: [
+                            "actionType": action.type.rawValue,
+                            "rejectedTool": toolName,
+                            "reason": "credentialsGated"
+                        ]
+                    ))
+                    return
+                }
+                let level: PermissionLevel? = await MainActor.run {
+                    router.permissionMatrix?.permissionLevel(for: toolName)
+                }
+                // Fail closed: if permissionMatrix is nil or tool is not .auto, reject.
+                guard let level, level == .auto else {
+                    BiscuitsLog.security.warning("Trigger '\(trigger.name)' rejected: tool '\(toolName)' requires user confirmation but no confirmation UI is available from background trigger")
+                    eventStore?.log(AgentEvent(
+                        type: .triggerFired,
+                        level: .userFacing,
+                        toolName: trigger.name,
+                        outputStatus: false,
+                        metadata: [
+                            "actionType": action.type.rawValue,
+                            "rejectedTool": toolName,
+                            "reason": "requiresConfirmation"
+                        ]
+                    ))
+                    return
+                }
                 var toolArgs: [String: ToolValue] = [:]
                 if let params = action.parameters {
                     for (key, value) in params {

@@ -1,0 +1,20 @@
+{
+  "name": "maps-routing-mcp",
+  "version": "1.0.0",
+  "description": "Production maps + routing MCP server — geocoding, reverse geocoding, driving/walking/cycling routes, distance matrices, isochrones, elevation. No API key required (OSM Nominatim + OSRM + Open-Elevation).",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "maps-routing-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

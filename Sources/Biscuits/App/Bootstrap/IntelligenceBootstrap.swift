@@ -74,14 +74,25 @@ struct IntelligenceBootstrap {
         // Skill engine (Phase 5) — only when DB available. Registers itself
         // as a tool with the chat router and loads stored skills in the
         // background.
+        // BUG FIX: `SkillGapDetector` requires a non-optional `AgentEventStore`.
+        // Previously this code force-unwrapped `eventStore!` inside the
+        // `if let db = database` branch on the assumption that an event store
+        // always exists whenever the database does. That coupling is fragile —
+        // future changes to `AgentEventStore.init` could break it silently
+        // and crash on launch. Gate the skill engine on BOTH `database` AND
+        // `eventStore` being available so a missing event store simply
+        // disables the skill engine instead of trapping.
         let skillEngine: SkillEngine?
-        if let db = database {
-            let gapDetector = SkillGapDetector(eventStore: eventStore!, memoryGraph: memoryGraph, router: intRouter)
+        if let db = database, let events = eventStore {
+            let gapDetector = SkillGapDetector(eventStore: events, memoryGraph: memoryGraph, router: intRouter)
             let engine = SkillEngine(
                 store: skillStore, gapDetector: gapDetector, author: skillAuthor,
-                settingsStore: settingsStore, eventStore: eventStore, router: intRouter, database: db
+                settingsStore: settingsStore, eventStore: events, router: intRouter, database: db
             )
             chat.toolRouter.register(engine)
+            engine.onDefinitionCacheInvalidation = { [weak chat] in
+                chat?.toolRouter.invalidateDefinitionCache()
+            }
             Task { await engine.initialize() }
             skillEngine = engine
         } else {

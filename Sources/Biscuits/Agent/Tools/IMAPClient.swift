@@ -26,12 +26,32 @@ actor IMAPClient {
     }
 
     func connect() async throws {
-        let params: NWParameters = useTLS ? .tls : .tcp
+        // BUG FIX: set a TCP connect timeout. Without this, a tarpit server
+        // or network dropping return packets will park the `await` at the
+        // system TCP default (~75s initial SYN retry, longer with retransmits).
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.connectionTimeout = 30
+        let params: NWParameters
+        if useTLS {
+            params = NWParameters(tls: NWProtocolTLS.Options(), tcp: tcpOptions)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcpOptions)
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw IMAPError.commandFailed("Invalid port number: \(port)")
         }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         self.connection = conn
+
+        EgressLog.shared.recordConnection(
+            host: host,
+            port: Int(port),
+            scheme: useTLS ? "imaps" : "imap",
+            method: "IMAP-CONNECT",
+            tool: "email_read",
+            conversationID: nil,
+            risk: .email
+        )
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OnceResumeContinuation(cont)
@@ -58,16 +78,35 @@ actor IMAPClient {
         // correctly. Without quoting, a password containing a space or
         // double-quote could cause a protocol-level parse error or,
         // worse, be misinterpreted as a separate IMAP command fragment.
-        let quotedUser = imapQuote(username)
-        let quotedPass = imapQuote(password)
+        let quotedUser = try imapQuote(username)
+        let quotedPass = try imapQuote(password)
+        // Peek at the tag that sendCommand will use, so we can check the
+        // tagged status line accurately.
+        let expectedTag = "A\(tagCounter + 1)"
         let resp = try await sendCommand("LOGIN \(quotedUser) \(quotedPass)")
-        guard resp.contains("OK") else { throw IMAPError.authFailed }
+        // BUG FIX: check for the TAGGED success, not a loose substring
+        // match. The old `resp.contains("OK")` would match untagged lines
+        // like `* OK [CAPABILITY ...]` even when login actually failed.
+        let okMarker = "\(expectedTag) OK"
+        guard resp.hasPrefix(okMarker)
+                || resp.contains("\r\n\(okMarker)")
+                || resp.contains("\n\(okMarker)") else {
+            throw IMAPError.authFailed
+        }
     }
 
     /// Quote a string for safe use as an IMAP atom/string argument per RFC 3501.
     /// Backslashes and double-quotes inside the value are escaped with a preceding
     /// backslash, and the whole value is wrapped in double-quotes.
-    private func imapQuote(_ s: String) -> String {
+    ///
+    /// BUG FIX: reject CR, LF, and NUL. RFC 3501 forbids these inside
+    /// quoted-string form; without this check, an LLM-supplied folder name
+    /// containing "\r\n" could inject arbitrary IMAP commands via CRLF
+    /// injection (e.g. `selectMailbox("INBOX\r\nA999 DELETE \"INBOX\"")`).
+    private func imapQuote(_ s: String) throws -> String {
+        if s.contains("\r") || s.contains("\n") || s.contains("\0") {
+            throw IMAPError.commandFailed("Invalid character (CR/LF/NUL) in IMAP argument")
+        }
         let escaped = s
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -75,7 +114,7 @@ actor IMAPClient {
     }
 
     func selectMailbox(_ name: String) async throws -> String {
-        try await sendCommand("SELECT \(imapQuote(name))")
+        try await sendCommand("SELECT \(try imapQuote(name))")
     }
 
     func fetchHeaders(range: String = "1:20") async throws -> String {
@@ -152,7 +191,21 @@ actor IMAPClient {
             }
             let chunk = try await readResponse()
             fullResponse += chunk
-            if chunk.contains("\(tag) OK") || chunk.contains("\(tag) NO") || chunk.contains("\(tag) BAD") {
+            // Check the accumulated buffer — not just the latest chunk —
+            // because the tagged completion line can straddle TCP segments
+            // (e.g., `"A001 "` at end of chunk N, `"OK Completed"` at start
+            // of chunk N+1). Anchor against CRLF or start-of-string so the
+            // literal tag appearing in a header doesn't false-positive.
+            // (Fix for H3.)
+            let okMarker = "\(tag) OK"
+            let noMarker = "\(tag) NO"
+            let badMarker = "\(tag) BAD"
+            let contains: (String) -> Bool = { marker in
+                fullResponse.hasPrefix(marker)
+                    || fullResponse.contains("\r\n\(marker)")
+                    || fullResponse.contains("\n\(marker)")
+            }
+            if contains(okMarker) || contains(noMarker) || contains(badMarker) {
                 break
             }
         }
@@ -165,16 +218,24 @@ actor IMAPClient {
         return try await withCheckedThrowingContinuation { cont in
             conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, err in
                 if let err { cont.resume(throwing: err); return }
-                if let data, let str = String(data: data, encoding: .utf8) {
-                    cont.resume(returning: str)
-                } else if let data, !data.isEmpty {
-                    // Server sent non-UTF8 data — throw a descriptive error
-                    // instead of returning an empty string that causes the
-                    // sendCommand loop to spin until the iteration/deadline
-                    // limit. Matches the SMTP client's handling.
-                    cont.resume(throwing: IMAPError.commandFailed(
-                        "Server sent \(data.count) bytes of non-UTF8 data"
-                    ))
+                if let data, !data.isEmpty {
+                    // BUG FIX: try UTF-8 first, then fall back to ISO Latin 1.
+                    // IMAP protocol lines are 7-bit ASCII but message bodies
+                    // can be any charset. Also, a TCP boundary can split a
+                    // multi-byte UTF-8 codepoint across chunks, causing
+                    // strict UTF-8 decode to fail even on valid UTF-8 streams.
+                    // ISO Latin 1 round-trips arbitrary bytes losslessly and
+                    // lets the read loop keep running; charset-aware decoding
+                    // is pushed up to the caller for body content.
+                    if let str = String(data: data, encoding: .utf8) {
+                        cont.resume(returning: str)
+                    } else if let str = String(data: data, encoding: .isoLatin1) {
+                        cont.resume(returning: str)
+                    } else {
+                        cont.resume(throwing: IMAPError.commandFailed(
+                            "Server sent \(data.count) bytes of undecodable data"
+                        ))
+                    }
                 } else {
                     cont.resume(throwing: IMAPError.commandFailed(
                         "Server sent empty response"

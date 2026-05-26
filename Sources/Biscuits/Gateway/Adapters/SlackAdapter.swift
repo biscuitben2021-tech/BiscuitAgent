@@ -90,6 +90,24 @@ final class SlackAdapter: NSObject, PlatformAdapter {
         return ts
     }
 
+    /// Agent-facing outbound send (tooladd4-22-4:16plan.md §2.3). Wraps
+    /// `chat.postMessage` with optional `thread_ts` for threaded replies.
+    /// Returns the Slack message timestamp on success.
+    func sendToChannel(channelID: String, text: String, threadTS: String? = nil) async throws -> String {
+        var params: [String: Any] = [
+            "channel": channelID,
+            "text": text
+        ]
+        if let thread = threadTS, !thread.isEmpty {
+            params["thread_ts"] = thread
+        }
+        let response = try await webAPICall("chat.postMessage", params: params, useBotToken: true)
+        guard let ts = response["ts"] as? String else {
+            throw SlackError.invalidResponse
+        }
+        return ts
+    }
+
     func editMessage(id: String, chatID: String, newText: String) async throws {
         guard !newText.isEmpty else { return }
         let params: [String: Any] = [
@@ -99,6 +117,55 @@ final class SlackAdapter: NSObject, PlatformAdapter {
         ]
         // chat.update can fail benignly if text hasn't changed — ignore errors here
         _ = try? await webAPICall("chat.update", params: params, useBotToken: true)
+    }
+
+    var supportsFileAttachments: Bool { true }
+
+    func sendFile(chatID: String, fileURL: URL, caption: String?, kind: PlatformFileKind) async throws {
+        // Slack's files.upload endpoint takes multipart/form-data with the
+        // file in the `file` field, the channel in `channels`, and an
+        // optional `initial_comment` for the caption. Same endpoint for
+        // every kind — Slack auto-classifies. We deliberately keep the
+        // legacy endpoint (rather than `files.uploadV2`) because it's a
+        // single round-trip; the v2 flow needs three separate calls
+        // (getUploadURL → PUT → completeUploadExternal) which has more
+        // failure modes for marginal benefit on small artifacts.
+        let data = try Data(contentsOf: fileURL)
+        let filename = fileURL.lastPathComponent
+        let mime = kind.mimeType(for: filename)
+
+        var form = MultipartFormBuilder()
+        form.appendField(name: "channels", value: chatID)
+        form.appendField(name: "filename", value: filename)
+        if let caption, !caption.isEmpty {
+            form.appendField(name: "initial_comment", value: caption)
+        }
+        form.appendFile(name: "file", filename: filename, mime: mime, data: data)
+        form.finalize()
+
+        guard let url = URL(string: "https://slack.com/api/files.upload") else {
+            throw SlackError.invalidResponse
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(botToken)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 60
+        request.httpBody = form.body
+
+        let (respData, response) = try await session.loggedData(
+            for: request,
+            tool: "gateway_slack",
+            risk: .gateway
+        )
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw SlackError.invalidResponse
+        }
+        if let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+           let ok = json["ok"] as? Bool, ok == false {
+            let err = (json["error"] as? String) ?? "unknown"
+            throw SlackError.apiError(err)
+        }
     }
 
     func sendTypingIndicator(chatID: String) async throws {
@@ -116,12 +183,19 @@ final class SlackAdapter: NSObject, PlatformAdapter {
 
     private func connectionLoop() async {
         var backoff: UInt64 = 1_000_000_000 // 1 second
+        // Track consecutive permanent failures (auth, invalid token) so
+        // the loop transitions to a permanent error state instead of
+        // retrying every 30 seconds forever when the app token is
+        // revoked or never worked. The user has no UI signal otherwise.
+        var consecutivePermanentFailures = 0
+        let permanentFailureThreshold = 5
 
         while !Task.isCancelled {
             do {
                 // 1. Open a one-shot Socket Mode connection URL
                 let wssURL = try await openSocketModeConnection()
                 backoff = 1_000_000_000 // reset on success
+                consecutivePermanentFailures = 0
 
                 // 2. Open a WebSocket to that URL
                 guard let url = URL(string: wssURL) else {
@@ -142,6 +216,38 @@ final class SlackAdapter: NSObject, PlatformAdapter {
 
                 BiscuitsLog.gateway.error("Slack connection error: \(error.localizedDescription)")
                 status = .error
+
+                // Classify error: an auth/invalid-token failure is
+                // permanent (no amount of retrying will fix it), while
+                // a transient network blip is recoverable.
+                let isPermanent: Bool
+                if let slackErr = error as? SlackError {
+                    switch slackErr {
+                    case .invalidToken: isPermanent = true
+                    case .apiError(let msg):
+                        // Slack tags permanent auth errors with these
+                        // strings in the response body.
+                        isPermanent = msg.contains("invalid_auth") ||
+                                      msg.contains("not_authed") ||
+                                      msg.contains("token_revoked") ||
+                                      msg.contains("token_expired")
+                    default: isPermanent = false
+                    }
+                } else {
+                    isPermanent = false
+                }
+                if isPermanent {
+                    consecutivePermanentFailures += 1
+                    if consecutivePermanentFailures >= permanentFailureThreshold {
+                        BiscuitsLog.gateway.error(
+                            "Slack adapter has hit \(consecutivePermanentFailures) consecutive permanent auth errors — stopping retry loop. Please re-authenticate via Settings > Gateway > Slack."
+                        )
+                        status = .error
+                        return
+                    }
+                } else {
+                    consecutivePermanentFailures = 0
+                }
 
                 try? await Task.sleep(nanoseconds: backoff)
                 backoff = min(backoff * 2, 30_000_000_000)
@@ -226,6 +332,23 @@ final class SlackAdapter: NSObject, PlatformAdapter {
             }
             return
         }
+
+        // 5. Catch-all: ACK any frame that carries an `envelope_id`,
+        //    regardless of `type`. Unknown frame types (e.g. a future
+        //    `block_actions` envelope) would otherwise be silently
+        //    ignored. Slack retries un-ACKed frames several times
+        //    before giving up, so a missing ACK creates noise and
+        //    duplicate delivery attempts. Cost of an extra ACK is
+        //    one outbound WS frame — far cheaper than the retry
+        //    storm.
+        if let envelopeID = json["envelope_id"] as? String {
+            let ack: [String: Any] = ["envelope_id": envelopeID]
+            if let ackData = try? JSONSerialization.data(withJSONObject: ack),
+               let ackStr = String(data: ackData, encoding: .utf8) {
+                try? await task.send(.string(ackStr))
+            }
+            BiscuitsLog.gateway.debug("Slack ACK'd unknown frame type '\(type ?? "<nil>")' to suppress retries")
+        }
     }
 
     private func processEvent(_ event: [String: Any]) async {
@@ -236,9 +359,34 @@ final class SlackAdapter: NSObject, PlatformAdapter {
 
         // Skip messages from bots (avoid loops)
         if event["bot_id"] != nil { return }
-        if (event["subtype"] as? String) != nil {
-            // message_changed, message_deleted, etc. — ignore
-            return
+
+        // Filter out non-user subtypes. A blanket "any subtype → drop" rule
+        // silently swallows legitimate user messages that Slack tags with
+        // subtype=file_share, thread_broadcast, me_message, etc. Only drop
+        // subtypes that are known system/edit/delete events.
+        if let subtype = event["subtype"] as? String {
+            let systemSubtypes: Set<String> = [
+                "message_changed",
+                "message_deleted",
+                "message_replied",
+                "channel_join",
+                "channel_leave",
+                "channel_topic",
+                "channel_purpose",
+                "channel_name",
+                "channel_archive",
+                "channel_unarchive",
+                "group_join",
+                "group_leave",
+                "bot_message",
+                "tombstone",
+                "reminder_add",
+                "pinned_item",
+                "unpinned_item"
+            ]
+            if systemSubtypes.contains(subtype) { return }
+            // Anything else (file_share, thread_broadcast, me_message, …)
+            // falls through as a user-generated message.
         }
 
         guard let text = event["text"] as? String, !text.isEmpty,
@@ -294,7 +442,11 @@ final class SlackAdapter: NSObject, PlatformAdapter {
         request.timeoutInterval = 15
         request.httpBody = try JSONSerialization.data(withJSONObject: params)
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.loggedData(
+            for: request,
+            tool: "gateway_slack",
+            risk: .gateway
+        )
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SlackError.invalidResponse
         }

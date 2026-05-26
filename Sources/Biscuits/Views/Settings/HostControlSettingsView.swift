@@ -12,6 +12,13 @@ struct HostControlSettingsView: View {
 
     @State private var isShowingAddSheet = false
     @State private var axGranted: Bool = false
+    // True after the user has pressed "Grant…" at least once in this session.
+    // We surface a "still waiting" hint while the prompt opens System Settings
+    // asynchronously — the immediate re-check after the call to
+    // `ensureAXPermission(prompt: true)` returns the OLD value because the
+    // system prompt is async. The re-check fires on a delay AND on
+    // `didBecomeActiveNotification` once the user returns from Settings.
+    @State private var didRequestGrant: Bool = false
 
     private let accentGold = Color(hex: "#C89B3C")
 
@@ -35,9 +42,20 @@ struct HostControlSettingsView: View {
                     if !axGranted {
                         Button("Grant…") {
                             _ = service.ensureAXPermission(prompt: true)
-                            // The grant dialog opens System Settings;
-                            // re-check on next layout.
-                            axGranted = service.ensureAXPermission(prompt: false)
+                            didRequestGrant = true
+                            // The grant dialog opens System Settings → Privacy
+                            // & Security → Accessibility ASYNCHRONOUSLY, so the
+                            // immediate re-check returns the OLD (false) value.
+                            // Schedule a delayed re-check so the banner flips
+                            // green as soon as the user toggles the switch in
+                            // System Settings and returns to Biscuits — but
+                            // don't rely on the delay alone; the real
+                            // refresh hook is `didBecomeActiveNotification`
+                            // below, which fires whenever the app regains
+                            // focus.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                axGranted = service.ensureAXPermission(prompt: false)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .tint(accentGold)
@@ -45,6 +63,16 @@ struct HostControlSettingsView: View {
                 }
                 .padding(8)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+
+                // Stale-state hint: the prompt is async, so users sometimes
+                // think the button "didn't do anything". Tell them what to do.
+                if !axGranted && didRequestGrant {
+                    Text("Opened System Settings → Privacy & Security → Accessibility. Toggle Biscuits on there, then return to this window — the banner above will update automatically.")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+                }
             }
 
             // Action buttons
@@ -106,6 +134,16 @@ struct HostControlSettingsView: View {
         .onAppear {
             axGranted = service.ensureAXPermission(prompt: false)
         }
+        #if canImport(AppKit)
+        // the project guardrails anti-pattern #8 forbids hitting filesystem state from a
+        // per-activation handler (stat() races). `ensureAXPermission(prompt: false)`
+        // hits the OS Accessibility API only — no filesystem touch — so it
+        // doesn't trip that rule. Required so the banner flips to green
+        // immediately when the user returns from System Settings after granting.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            axGranted = service.ensureAXPermission(prompt: false)
+        }
+        #endif
     }
 
     private func displayName(for bundleID: String) -> String {
@@ -178,7 +216,13 @@ private struct HostControlAddAppSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var manualBundleID: String = ""
-    @State private var includeAppleScript: Bool = false
+    // Cache `service.listApps()` once at mount + on explicit refresh. Calling
+    // it inside `body` would re-enumerate every running NSRunningApplication
+    // on every redraw (the sheet body re-runs when the @ObservedObject
+    // publishes any change — e.g. toggling an approval). Refresh via the
+    // explicit button below if the running-apps set changes while the sheet
+    // is open.
+    @State private var runningApps: [HostApp] = []
 
     private let accentGold = Color(hex: "#C89B3C")
 
@@ -246,12 +290,23 @@ private struct HostControlAddAppSheet: View {
             Divider()
 
             // Running apps list
-            Text("Running apps")
-                .font(.system(size: 12, weight: .medium))
+            HStack {
+                Text("Running apps")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Button {
+                    runningApps = service.listApps()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("Re-enumerate currently running apps")
+            }
 
             ScrollView {
                 VStack(spacing: 4) {
-                    ForEach(service.listApps(), id: \.bundleID) { app in
+                    ForEach(runningApps, id: \.bundleID) { app in
                         RunningAppRow(
                             app: app,
                             isApproved: service.persistentAllowedBundleIDs.contains(app.bundleID),
@@ -268,6 +323,12 @@ private struct HostControlAddAppSheet: View {
         }
         .padding(20)
         .frame(width: 480)
+        .onAppear {
+            // Snapshot the running-apps set once. Refresh button above lets
+            // the user re-enumerate if a new app launches while the sheet
+            // is open. NOT touched on every body invalidation.
+            runningApps = service.listApps()
+        }
     }
 }
 

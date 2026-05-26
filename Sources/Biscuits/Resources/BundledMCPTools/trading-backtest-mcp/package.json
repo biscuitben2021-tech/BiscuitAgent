@@ -1,0 +1,20 @@
+{
+  "name": "trading-backtest-mcp",
+  "version": "1.0.0",
+  "description": "Backtest trading strategies on OHLCV CSV data. Sharpe, Sortino, Calmar, max drawdown, walk-forward, Monte Carlo.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "trading-backtest-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "license": "MIT"
+}

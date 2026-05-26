@@ -84,6 +84,11 @@ final class EvalRunner {
                 try await assistantService.send(userText: evalCase.prompt, conversation: &local)
                 return local
             }
+        } catch is EvalTimeoutError {
+            capture.error = "timeout after \(timeout)s"
+            // Reset the assistant service session so a timed-out send
+            // doesn't contaminate the next eval case.
+            assistantService.sessionTokenTotal = 0
         } catch {
             capture.error = String(describing: error)
         }

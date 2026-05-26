@@ -122,6 +122,12 @@ final class CalendarToolProvider: ObservableObject, VMAppToolProvider {
         let endDate = call.arguments["end"]?.stringValue.flatMap { iso.date(from: $0) } ?? startDate.addingTimeInterval(7 * 86400)
         let calName = call.arguments["calendar"]?.stringValue
 
+        // EventKit raises NSInvalidArgumentException when end < start,
+        // which Swift cannot catch. Guard explicitly.
+        guard endDate >= startDate else {
+            return ToolResultPayload(toolCallID: call.id, content: "Invalid date range: end date must be on or after start date.", isError: true)
+        }
+
         let predicate = store.predicateForEvents(withStart: startDate, end: endDate, calendars: nil)
         var events = store.events(matching: predicate)
 
@@ -227,7 +233,12 @@ final class CalendarToolProvider: ObservableObject, VMAppToolProvider {
             return ToolResultPayload(toolCallID: call.id, content: "Missing 'query' argument", isError: true)
         }
 
-        let days = call.arguments["days"]?.intValue ?? 30
+        // BUG FIX: clamp `days` in the floating-point domain BEFORE
+        // converting to Int to avoid a fatal trap on out-of-range Double
+        // values (e.g. 1e20). `ToolValue.intValue` uses `Int(Double)` which
+        // traps on NaN, Inf, and values outside Int.min...Int.max.
+        let rawDaysDouble = call.arguments["days"]?.doubleValue ?? 30
+        let days = Int(max(1, min(rawDaysDouble, 365)))
         let start = Date().addingTimeInterval(Double(-days) * 86400)
         let end = Date().addingTimeInterval(Double(days) * 86400)
 

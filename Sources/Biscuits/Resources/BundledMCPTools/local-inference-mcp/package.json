@@ -1,0 +1,20 @@
+{
+  "name": "local-inference-mcp",
+  "version": "1.0.0",
+  "description": "Bridge to local LLM backends (Ollama, LM Studio, llama.cpp server). Detect, list/pull/delete models, generate, chat, embed, stream, compare, health check. 127.0.0.1 only.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "local-inference-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "license": "MIT"
+}

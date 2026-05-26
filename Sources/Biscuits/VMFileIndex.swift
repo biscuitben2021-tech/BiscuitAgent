@@ -59,6 +59,13 @@ struct NLFileEmbeddingProvider: VMFileEmbeddingProvider {
 
 /// OpenAI `text-embedding-3-small` provider. 1536-dim, batch up to 64 inputs
 /// per request to stay under the JSON payload sweet spot.
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - `modelName`, `dimensions`, `apiKey`, `baseURL`, and `session` are
+//    all `let`-bound after init.
+//  - `URLSession` is documented thread-safe.
+// No mutable state exists on this provider — Sendable conformance is
+// purely formal so it can cross actor isolation boundaries.
 final class OpenAIFileEmbeddingProvider: VMFileEmbeddingProvider, @unchecked Sendable {
     let modelName: String = "text-embedding-3-small"
     let dimensions: Int = 1536
@@ -105,10 +112,15 @@ final class OpenAIFileEmbeddingProvider: VMFileEmbeddingProvider, @unchecked Sen
         else {
             throw VMFileIndexError.embeddingRequestFailed("Malformed response")
         }
-        // Preserve input order using the `index` field if present.
+        // Preserve input order using the `index` field if present. The `index`
+        // field is provider-controlled (the user picks `baseURL`); a hostile or
+        // buggy embedding endpoint could return `index: 99999` or a negative
+        // value and trip `ordered[pos]` out-of-bounds. Clamp/skip rather than
+        // crash the indexer.
         var ordered = [[Float]](repeating: [], count: arr.count)
         for (i, entry) in arr.enumerated() {
             let pos = (entry["index"] as? Int) ?? i
+            guard pos >= 0 && pos < ordered.count else { continue }
             if let raw = entry["embedding"] as? [Double] {
                 ordered[pos] = raw.map(Float.init)
             } else if let raw = entry["embedding"] as? [NSNumber] {
@@ -509,7 +521,15 @@ actor VMFileIndex {
     private func snippetText(meta: VMFileChunkMetadata) throws -> String {
         // Best-effort: read the file fully and slice. Files are <=256KB so this
         // is cheap. If reading fails, fall back to an empty snippet.
-        var snippet = ""
+        //
+        // BUG FIX: previously this function captured a `var snippet` local
+        // into a `Task` closure and read it back after a 2s `semaphore.wait`.
+        // If the Task hadn't finished before the timeout (or finished racing
+        // the read), the main thread could read `snippet` while the Task was
+        // mid-mutation — an actual data race on a String var. Route the
+        // result through a lock-guarded box so reads always observe a
+        // complete value (or the initial empty string on timeout).
+        let box = SnippetBox()
         let semaphore = DispatchSemaphore(value: 0)
         Task {
             do {
@@ -518,17 +538,17 @@ actor VMFileIndex {
                 let start = max(0, meta.startLine - 1)
                 let end = Swift.min(lines.count, meta.endLine)
                 if start < end {
-                    snippet = lines[start..<end].joined(separator: "\n")
+                    box.set(lines[start..<end].joined(separator: "\n"))
                 }
             } catch {
-                snippet = ""
+                // leave the box at its default empty string
             }
             semaphore.signal()
         }
         // Bridge IO over the serial console can be slow; cap snippet read at
         // 2 seconds and return whatever we have.
         _ = semaphore.wait(timeout: .now() + 2.0)
-        return snippet
+        return box.value
     }
 
     // MARK: - State Persistence
@@ -577,6 +597,48 @@ actor VMFileIndex {
 // DatabasePool) but were never marked Sendable. The actor needs to hold them
 // across isolation domains, so we declare them safe to share here. This is the
 // minimal change to existing files; both stores genuinely are thread-safe.
-
+//
+// MARK: - Concurrency (MemoryVectorStore)
+// `@unchecked Sendable` is correct because:
+//  - `dbPool: DatabasePool` is GRDB's thread-safe pool — reads/writes
+//    serialize internally on its dedicated queue.
+//  - `index: [String: [Float]]` and `indexSourceTypes: [String: String]`
+//    are mutable but every read and write enters `indexLock: NSLock`
+//    before touching them. Audits #71, #86, and #105 (April 2026)
+//    explicitly co-located DB writes inside `indexLock` so there is no
+//    interleaving between persistent and in-memory views of the store.
+//  - `onDeviceEmbedding: NLEmbedding?` is `let`-bound after init.
+// All mutation is gated through `indexLock: NSLock` and GRDB's internal
+// `DatabasePool` synchronization.
+// Conversion to `actor` was considered but rejected: `search`,
+// `embedOnDevice`, and `storeEmbedding` are called synchronously from
+// SLL post-turn hooks and from MainActor SwiftUI code. Forcing every
+// caller to `await` cascades wide.
+//
+// MARK: - Concurrency (MemoryKVStore)
+// `@unchecked Sendable` is correct because every method routes through
+// GRDB's `DatabasePool`, which provides its own serial-queue
+// synchronization. There is no in-memory mutable state on `MemoryKVStore`
+// outside the GRDB pool's bookkeeping.
 extension MemoryVectorStore: @unchecked Sendable {}
 extension MemoryKVStore: @unchecked Sendable {}
+
+// MARK: - Concurrency
+// Lock-guarded String box used by `VMFileIndex.snippetText` so the
+// background Task that reads bridge content can hand its result back to
+// the synchronous caller without exposing the mutation to a torn read
+// when the caller's 2-second semaphore wait times out.
+// `@unchecked Sendable` is correct because:
+//  - Mutable state: `_value: String`. The only other field is `lock`.
+//  - Synchronization: NSLock held during every read and write — `set`
+//    overwrites under the lock, `value` returns a copy under the lock.
+//  - Callers: the Task closure (on a cooperative pool thread) and the
+//    surrounding synchronous function (any caller of `snippetText`,
+//    typically the file-index search path). Both converge on the same
+//    NSLock.
+private final class SnippetBox: @unchecked Sendable {
+    private var _value: String = ""
+    private let lock = NSLock()
+    func set(_ v: String) { lock.lock(); _value = v; lock.unlock() }
+    var value: String { lock.lock(); defer { lock.unlock() }; return _value }
+}

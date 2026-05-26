@@ -17,6 +17,17 @@ struct CustomToolManifest: Codable, Identifiable, Equatable {
     var createdAt: Date
     var sourceURL: String?               // populated when imported from a URL
 
+    /// Where to look up the auth secret. Defaults to `.keychain` so every
+    /// existing manifest on disk decodes unchanged (Swift `Codable`
+    /// synthesises decoding-with-default for any property that has a
+    /// default value). User-driven manifests installed via the Custom
+    /// Tools settings panel continue to read from `CredentialStore.shared`
+    /// under `custom_tool_<id>`. Self-learn-built manifests (Killer
+    /// Feature 1) set this to `.workspaceAgentTools(keyName:)` so the
+    /// bridge reads from `<workspace>/Credentials/AgentTools/<id>/<key>.enc`
+    /// via `CredentialsLock.readToolSecret` instead.
+    var secretSource: SecretSource = .keychain
+
     enum Kind: String, Codable, Equatable { case http }
 
     init(
@@ -29,7 +40,8 @@ struct CustomToolManifest: Codable, Identifiable, Equatable {
         auth: CustomToolAuth = CustomToolAuth(type: .none),
         tools: [CustomToolAction],
         createdAt: Date = Date(),
-        sourceURL: String? = nil
+        sourceURL: String? = nil,
+        secretSource: SecretSource = .keychain
     ) {
         self.id = id
         self.name = name
@@ -41,6 +53,7 @@ struct CustomToolManifest: Codable, Identifiable, Equatable {
         self.tools = tools
         self.createdAt = createdAt
         self.sourceURL = sourceURL
+        self.secretSource = secretSource
     }
 
     /// Returns a user-facing validation error, or nil if the manifest is OK.

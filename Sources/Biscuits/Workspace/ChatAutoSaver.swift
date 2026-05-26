@@ -58,9 +58,13 @@ final class ChatAutoSaver: ObservableObject {
 
     private func scheduleSave(for conversation: Conversation) {
         guard settingsStore.settings.autoSaveChatsEnabled else { return }
-        // Do not persist empty conversations — they'd pollute the Chats
-        // folder with empty markdown files on every "New conversation" click.
-        guard !conversation.messages.isEmpty else { return }
+        // Do not persist empty or private conversations. Private chats also
+        // cancel any pending trailing-edge write that was queued while the
+        // conversation was still normal.
+        guard Self.shouldPersist(conversation) else {
+            pendingSaves[conversation.id]?.cancel()
+            return
+        }
 
         let now = Date()
         if let last = lastSaveAt[conversation.id], now.timeIntervalSince(last) < throttleInterval {
@@ -88,10 +92,16 @@ final class ChatAutoSaver: ObservableObject {
         let current = chatVM.activeConversation?.id == conversation.id
             ? (chatVM.activeConversation ?? conversation)
             : conversation
-        guard !current.messages.isEmpty else { return }
+        guard Self.shouldPersist(current) else { return }
 
-        let markdown = Self.renderMarkdown(current)
-        let filename = filenameForConversation(current)
+        // Scrub through the same canonical path manual exports use BEFORE
+        // both the markdown render and the JSON mirror. Both autosave sinks
+        // land in `<workspace>/Chats/...` and persist indefinitely, so they
+        // must share ConversationExporter/Redactor coverage exactly.
+        let redacted = Self.redactCredentialsGated(current)
+
+        let markdown = Self.renderMarkdown(redacted)
+        let filename = filenameForConversation(redacted)
 
         do {
             _ = try await organizer.saveText(
@@ -99,18 +109,37 @@ final class ChatAutoSaver: ObservableObject {
                 filename: filename,
                 content: markdown
             )
-            // JSON mirror in the hidden subfolder.
-            if let data = try? BiscuitsStorage.makeEncoder().encode(current),
+            // JSON mirror in the hidden subfolder. Encode the REDACTED copy
+            // so the JSON sink lands scrubbed bytes too.
+            if let data = try? BiscuitsStorage.makeEncoder().encode(redacted),
                let json = String(data: data, encoding: .utf8) {
                 _ = try? await organizer.saveChatJSON(
-                    filename: "\(current.id.uuidString).json",
+                    filename: "\(redacted.id.uuidString).json",
                     content: json
                 )
             }
-            lastSaveAt[current.id] = Date()
+            lastSaveAt[redacted.id] = Date()
         } catch {
             BiscuitsLog.storage.error("ChatAutoSaver save failed: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Autosave privacy / redaction
+
+    /// True only for conversations that may be written to the VM workspace
+    /// autosave mirrors.
+    nonisolated static func shouldPersist(_ conversation: Conversation) -> Bool {
+        conversation.privacy == .normal
+            && !PrivacyRegistry.shared.isPrivate(conversation.id)
+            && !conversation.messages.isEmpty
+    }
+
+    /// Build a Conversation copy with persistent-export redaction applied.
+    /// Kept under the historical name for existing tests/callers, but the
+    /// implementation deliberately delegates to `ConversationExporter` so
+    /// autosave, JSON export, Markdown export, and PDF export cannot drift.
+    nonisolated static func redactCredentialsGated(_ conversation: Conversation) -> Conversation {
+        ConversationExporter.scrubSensitiveContent(conversation)
     }
 
     // MARK: - Filename

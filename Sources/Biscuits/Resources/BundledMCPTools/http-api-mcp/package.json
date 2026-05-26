@@ -1,0 +1,20 @@
+{
+  "name": "http-api-mcp",
+  "version": "1.0.0",
+  "description": "Universal HTTP / REST / GraphQL client MCP server. Send arbitrary requests, save them as a named library, replay, assert response contracts, run rate-limit tests, and step through OAuth2 client-credentials flows.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "http-api-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

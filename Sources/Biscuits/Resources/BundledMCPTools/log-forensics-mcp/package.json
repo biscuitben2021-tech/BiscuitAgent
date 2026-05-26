@@ -1,0 +1,21 @@
+{
+  "name": "log-forensics-mcp",
+  "version": "1.0.0",
+  "description": "Stream-ingest multi-GB log files (plain, gz, bz2), parse common formats (nginx/apache/syslog/journald/k8s/JSON), build timelines, mine patterns, detect anomalies, correlate across sources.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "log-forensics-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.3.0"
+  },
+  "license": "MIT"
+}

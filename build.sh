@@ -1,112 +1,152 @@
 #!/bin/bash
-# build.sh — Build Biscuits and update the .app bundle.
+# build.sh — Build Biscuits and refresh the local .app bundle.
 #
 # Usage:
-#   ./build.sh             # build the .app bundle (default)
-#   ./build.sh eval        # build then run the agent eval suite
-#   ./build.sh eval --filter memory   # subset of cases
+#   ./build.sh                  # build the macOS app
+#   ./build.sh eval [args...]   # build, then run the eval CLI
+#   ./build.sh clean            # remove build outputs and the local app bundle
 #
-# The `eval` subcommand corresponds to the `make eval` target the agent eval
-# spec asks for. It builds the binary, then invokes it with the `--eval` flag
-# so the same binary serves as both the SwiftUI app and the `biscuits-eval` CLI.
+# Large Linux VM artifacts are intentionally not committed to the public repo.
+# If Resources/LinuxVM/ contains a complete verified image set, this script
+# bundles it into Biscuits.app. Otherwise it builds the app without the VM
+# images; the app can still use a complete image set from Application Support.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_BUNDLE="$SCRIPT_DIR/Biscuits.app"
 APP_BINARY="$APP_BUNDLE/Contents/MacOS/Biscuits"
+PRODUCT="Biscuits"
 
-build_binary() {
-    echo "Building Biscuits..."
+# Pinned SHA-256 values for a complete generated VM image set. These match the
+# scripts under Scripts/ and are used when Resources/LinuxVM/ is present.
+ISO_SHA256_EXPECTED="c80f4541c96dcdacd4c603596aa8bc9e1ea2d16a8a0affb546a86f50f6554eef"
+VMLINUZ_EXTRACTED_SHA256_EXPECTED="63d649a718b4e9e3b07e9f39cff456001d9689aa0a9ff393a6ff9e9a991a3fe9"
+INITRAMFS_SHA256_EXPECTED="d639d3098230d9eaa6fd9ec45e162fb951c9a13bd7f5ea0192910345c2c6483b"
+
+verify_sha() {
+    local file="$1"
+    local expected="$2"
+    local actual
+    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    if [ "$actual" != "$expected" ]; then
+        echo "ERROR: $(basename "$file") SHA-256 mismatch" >&2
+        echo "  expected: $expected" >&2
+        echo "  actual:   $actual" >&2
+        exit 1
+    fi
+}
+
+copy_resource_bundles() {
+    local bin_path="$1"
+    local resources_dir="$APP_BUNDLE/Contents/Resources"
+    mkdir -p "$resources_dir"
+    for bundle in "$bin_path"/*.bundle; do
+        [ -d "$bundle" ] || continue
+        local bundle_name
+        bundle_name="$(basename "$bundle")"
+        rm -rf "$resources_dir/$bundle_name"
+        cp -R "$bundle" "$resources_dir/$bundle_name"
+    done
+}
+
+copy_vm_images_if_present() {
+    local source_dir="$SCRIPT_DIR/Resources/LinuxVM"
+    local dest_dir="$APP_BUNDLE/Contents/Resources/LinuxVM"
+    local required=(rootfs.img vmlinuz-extracted.bin initramfs-virt)
+
+    for file in "${required[@]}"; do
+        if [ ! -f "$source_dir/$file" ]; then
+            rm -rf "$dest_dir"
+            echo "Note: VM images not bundled. To create a self-contained app, populate Resources/LinuxVM/ first."
+            return 0
+        fi
+    done
+
+    verify_sha "$source_dir/rootfs.img" "$ISO_SHA256_EXPECTED"
+    verify_sha "$source_dir/vmlinuz-extracted.bin" "$VMLINUZ_EXTRACTED_SHA256_EXPECTED"
+    verify_sha "$source_dir/initramfs-virt" "$INITRAMFS_SHA256_EXPECTED"
+
+    mkdir -p "$dest_dir"
+    cp "$source_dir/rootfs.img" "$dest_dir/rootfs.img"
+    cp "$source_dir/vmlinuz-extracted.bin" "$dest_dir/vmlinuz-extracted.bin"
+    cp "$source_dir/initramfs-virt" "$dest_dir/initramfs-virt"
+    rm -f "$dest_dir/vmlinuz"
+    echo "Linux VM images bundled and SHA-256 verified."
+}
+
+sign_app_if_possible() {
+    if ! command -v codesign >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local entitlements="$SCRIPT_DIR/Resources/Biscuits.entitlements"
+    if [ -f "$entitlements" ]; then
+        codesign --force --deep --sign - \
+            --entitlements "$entitlements" \
+            --options runtime \
+            "$APP_BUNDLE"
+    else
+        codesign --force --deep --sign - "$APP_BUNDLE"
+    fi
+    codesign --verify --deep --strict "$APP_BUNDLE"
+}
+
+build_app() {
     cd "$SCRIPT_DIR"
-    swift build 2>&1 | grep -v "warning:" || [[ ${PIPESTATUS[0]} -eq 0 ]]
+    swift build --product "$PRODUCT"
 
-    BIN_PATH=$(swift build --show-bin-path 2>/dev/null)
-    BUILT_BINARY="$BIN_PATH/Biscuits"
+    local bin_path
+    local built_binary
+    bin_path="$(swift build --show-bin-path 2>/dev/null)"
+    built_binary="$bin_path/$PRODUCT"
 
-    if [ ! -f "$BUILT_BINARY" ]; then
-        echo "ERROR: Build failed — binary not found at $BUILT_BINARY"
+    if [ ! -f "$built_binary" ]; then
+        echo "ERROR: build failed; binary not found at $built_binary" >&2
         exit 1
     fi
 
-    # Copy binary into .app bundle
-    cp "$BUILT_BINARY" "$APP_BINARY"
-
-    # Sync Info.plist into .app bundle
+    mkdir -p "$APP_BUNDLE/Contents/MacOS"
+    mkdir -p "$APP_BUNDLE/Contents/Resources"
+    cp "$built_binary" "$APP_BINARY"
     cp "$SCRIPT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 
-    # Copy SPM resource bundles into the .app Resources directory.
-    # SPM builds .bundle directories next to the binary; the app loads them
-    # via Bundle.main.resourceURL at runtime.
-    RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
-    mkdir -p "$RESOURCES_DIR"
-    for bundle in "$BIN_PATH"/*.bundle; do
-        [ -d "$bundle" ] || continue
-        bundle_name="$(basename "$bundle")"
-        # Remove stale copy, then sync fresh
-        rm -rf "$RESOURCES_DIR/$bundle_name"
-        cp -R "$bundle" "$RESOURCES_DIR/$bundle_name"
-    done
-
-    # Bundle VM images (vmlinuz + rootfs.img) into the .app if available.
-    # This makes the .app self-contained — users don't need to provide their own
-    # images. If not found, the app still works (falls back to ~/Library/App Support).
-    VM_SOURCE_DIR="$HOME/Library/Application Support/Biscuits/v2/LinuxVM"
-    VM_DEST_DIR="$RESOURCES_DIR/LinuxVM"
-    VM_FOUND=0
-    mkdir -p "$VM_DEST_DIR"
-    if [ -f "$VM_SOURCE_DIR/vmlinuz" ]; then
-        echo "Bundling vmlinuz into .app..."
-        cp "$VM_SOURCE_DIR/vmlinuz" "$VM_DEST_DIR/vmlinuz"
-        VM_FOUND=1
-    fi
-    if [ -f "$VM_SOURCE_DIR/rootfs.img" ]; then
-        echo "Bundling rootfs.img into .app..."
-        cp "$VM_SOURCE_DIR/rootfs.img" "$VM_DEST_DIR/rootfs.img"
-        VM_FOUND=1
-    fi
-    if [ "$VM_FOUND" -eq 1 ]; then
-        # Also bundle initrd.img if present (optional)
-        if [ -f "$VM_SOURCE_DIR/initrd.img" ]; then
-            cp "$VM_SOURCE_DIR/initrd.img" "$VM_DEST_DIR/initrd.img"
-        fi
-        echo "VM images bundled successfully."
-    else
-        echo "Note: VM images not found — they can be added later"
-        # Clean up empty directory
-        rmdir "$VM_DEST_DIR" 2>/dev/null || true
-    fi
-
-    # Copy entitlements for reference (not embedded — use codesign for that)
     if [ -f "$SCRIPT_DIR/Resources/Biscuits.entitlements" ]; then
-        cp "$SCRIPT_DIR/Resources/Biscuits.entitlements" "$APP_BUNDLE/Contents/Resources/Biscuits.entitlements"
+        cp "$SCRIPT_DIR/Resources/Biscuits.entitlements" \
+            "$APP_BUNDLE/Contents/Resources/Biscuits.entitlements"
+    fi
+    if [ -f "$SCRIPT_DIR/Resources/Biscuits.icns" ]; then
+        cp "$SCRIPT_DIR/Resources/Biscuits.icns" \
+            "$APP_BUNDLE/Contents/Resources/Biscuits.icns"
     fi
 
-    # Strip the quarantine attribute so macOS doesn't block it
-    xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+    copy_resource_bundles "$bin_path"
+    copy_vm_images_if_present
 
-    echo "$BUILT_BINARY"
+    xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+    sign_app_if_possible
+
+    echo "$built_binary"
 }
 
 case "${1:-build}" in
+    build|"")
+        build_app >/dev/null
+        echo "Done! Biscuits.app is ready."
+        echo "Open with: open \"$APP_BUNDLE\""
+        ;;
     eval)
         shift
-        BIN=$(build_binary)
-        echo ""
-        echo "Running eval suite via $BIN --eval $*"
-        echo ""
-        # Run the eval CLI baked into the same binary. Exits 0 on full pass,
-        # 1 on any failure, 2 on configuration errors.
+        BIN="$(build_app)"
         "$BIN" --eval "$@"
         ;;
-    build|"")
-        build_binary > /dev/null
-        echo "Done! Biscuits.app is ready."
-        echo "Open with:  open \"$APP_BUNDLE\""
+    clean)
+        rm -rf "$SCRIPT_DIR/.build" "$SCRIPT_DIR/.swiftpm" "$APP_BUNDLE" "$SCRIPT_DIR/Package.resolved"
+        echo "Cleaned build outputs."
         ;;
     *)
-        echo "Unknown subcommand: $1"
-        echo "Usage: $0 [build|eval]"
+        echo "Unknown subcommand: $1" >&2
+        echo "Usage: $0 [build|eval|clean]" >&2
         exit 2
         ;;
 esac

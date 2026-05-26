@@ -125,6 +125,7 @@ enum ANSIParser {
 
         var lastEnd = 0
         let matches = sgrPattern.matches(in: input, range: fullRange)
+        let hadAnyMatch = !matches.isEmpty
 
         for match in matches {
             let matchRange = match.range
@@ -141,8 +142,15 @@ enum ANSIParser {
             // Parse the SGR parameters
             if match.numberOfRanges >= 2 {
                 let paramsRange = match.range(at: 1)
-                let paramsStr = nsString.substring(with: paramsRange)
-                currentStyle = applySGR(paramsStr, to: currentStyle)
+                // BUG FIX: NSRegularExpression can report capture-group ranges with
+                // `location == NSNotFound` when the group did not participate in the
+                // match. `substring(with:)` on such a range crashes. Guard before
+                // slicing.
+                if paramsRange.location != NSNotFound, paramsRange.length >= 0,
+                   paramsRange.location + paramsRange.length <= nsString.length {
+                    let paramsStr = nsString.substring(with: paramsRange)
+                    currentStyle = applySGR(paramsStr, to: currentStyle)
+                }
             }
 
             lastEnd = matchRange.location + matchRange.length
@@ -156,8 +164,12 @@ enum ANSIParser {
             }
         }
 
-        // If no escape sequences found at all, return the raw text
-        if segments.isEmpty && !input.isEmpty {
+        // If no escape sequences found at all, return the raw text.
+        // BUG FIX: previously this also fired when the input WAS entirely ANSI
+        // escapes and produced no text segments — which rendered the raw escape
+        // bytes as visible literal text. Only fall back to raw when we matched
+        // zero escapes.
+        if segments.isEmpty && !hadAnyMatch {
             segments.append(ANSISegment(text: input, style: .reset))
         }
 
@@ -185,7 +197,31 @@ enum ANSIParser {
             return .reset
         }
 
-        let codes = params.split(separator: ";").compactMap { UInt8($0) }
+        // BUG FIX (MEDIUM): the previous parse path used
+        // `compactMap { UInt8($0) }` which silently dropped any token whose
+        // value didn't fit in 0..255 OR wasn't numeric. For inputs like
+        // `\e[38;5;999m` the 999 was dropped and the parser was left with
+        // a short [38, 5] array, so the 256-color escape silently failed.
+        // Worse, on `\e[38;5;100;1m` (with a trailing 1) the drop SHIFTED
+        // subsequent positions, causing `codes[i+2]` to read from the
+        // wrong slot.
+        //
+        // Fix: parse each token as Int and validate per-position. The
+        // moment we hit a non-numeric token, abandon the rest of the SGR
+        // sequence rather than continue with a misaligned index.
+        let rawCodes: [Int?] = params.split(separator: ";").map { Int($0) }
+        var validated: [UInt8] = []
+        validated.reserveCapacity(rawCodes.count)
+        for code in rawCodes {
+            guard let value = code, (0...255).contains(value) else {
+                // Stop on the first invalid token. Returning what we've
+                // accumulated so far is safe — the partial style change
+                // is bounded by `i < codes.count` in the loop below.
+                break
+            }
+            validated.append(UInt8(value))
+        }
+        let codes = validated
         var i = 0
 
         while i < codes.count {

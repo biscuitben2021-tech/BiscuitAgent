@@ -150,7 +150,11 @@ final class GoalStack: ObservableObject {
             goals[child.id] = child
             childIDs.append(child.id)
         }
-        var rootCopy = goals[root.id]!
+        // BUG FIX: avoid the force-unwrap on `goals[root.id]!`. We have the
+        // `root` local in scope already and just inserted it three lines up,
+        // but if a future refactor moves the insertion the force-unwrap
+        // becomes a crash. Use the local directly.
+        var rootCopy = root
         rootCopy.childIDs = childIDs
         goals[root.id] = rootCopy
 
@@ -224,18 +228,37 @@ final class GoalStack: ObservableObject {
             // don't crash, but the run is effectively over.
             return current
         }
+        // BUG FIX (MED-3): the previous implementation treated missing
+        // children (dangling IDs in `parent.childIDs` that weren't in
+        // `goals`) as TERMINAL, which combined with `anyFailed` returning
+        // false for missing children would silently auto-promote a parent
+        // whose entire child list had been lost (e.g. via a tampered
+        // persisted snapshot) to `.completed` — reporting success without
+        // doing any work. Treat dangling children as a hard failure so
+        // recovery is visible and the autonomous loop doesn't false-success.
+        var sawDangling = false
         let allTerminal = parent.childIDs.allSatisfy { id in
-            guard let child = goals[id] else { return true }
+            guard let child = goals[id] else {
+                BiscuitsLog.assistant.warning("GoalStack: dangling childID \(id.uuidString, privacy: .public) under parent \(parent.id.uuidString, privacy: .public) — treating as failed")
+                sawDangling = true
+                return false
+            }
             return child.status == .completed
                 || child.status == .failed
                 || child.status == .abandoned
         }
         if allTerminal {
-            let anyFailed = parent.childIDs.contains { id in
+            let anyFailedOrAbandoned = parent.childIDs.contains { id in
                 guard let child = goals[id] else { return false }
-                return child.status == .failed
+                return child.status == .failed || child.status == .abandoned
             }
-            parent.status = anyFailed ? .failed : .completed
+            parent.status = anyFailedOrAbandoned ? .failed : .completed
+            parent.updatedAt = now
+            goals[parent.id] = parent
+        } else if sawDangling {
+            // Not all terminal because at least one child was missing.
+            // Mark the parent failed so the autonomous loop notices.
+            parent.status = .failed
             parent.updatedAt = now
             goals[parent.id] = parent
         }
@@ -347,7 +370,12 @@ final class GoalStack: ObservableObject {
     func pathToRoot(from id: UUID?) -> [Goal] {
         var path: [Goal] = []
         var cursor = id
+        // BUG FIX: defend against a malformed parent chain (introduced by a
+        // tampered persisted snapshot) that forms a cycle. Without the
+        // visited set this loop runs forever and hangs the main actor.
+        var visited: Set<UUID> = []
         while let cid = cursor, let g = goals[cid] {
+            if !visited.insert(cid).inserted { break }
             path.append(g)
             cursor = g.parentID
         }
@@ -357,11 +385,20 @@ final class GoalStack: ObservableObject {
     /// Recursive depth-first walk over a subtree, returning every goal
     /// reachable from `id` (inclusive). Used by the renderer and by tests.
     func subtree(of id: UUID) -> [Goal] {
+        // BUG FIX: replace naive recursion with an iterative DFS that tracks
+        // visited nodes. A cycle in `childIDs` (e.g. from a tampered persisted
+        // snapshot) would previously recurse forever and overflow the stack.
+        var visited: Set<UUID> = []
         var out: [Goal] = []
-        guard let root = goals[id] else { return out }
-        out.append(root)
-        for childID in root.childIDs {
-            out.append(contentsOf: subtree(of: childID))
+        var stack: [UUID] = [id]
+        while let next = stack.popLast() {
+            guard !visited.contains(next), let goal = goals[next] else { continue }
+            visited.insert(next)
+            out.append(goal)
+            // Preserve sibling order in depth-first output by pushing in reverse.
+            for childID in goal.childIDs.reversed() {
+                if !visited.contains(childID) { stack.append(childID) }
+            }
         }
         return out
     }
@@ -403,7 +440,11 @@ final class GoalStack: ObservableObject {
         // The "previous" id we came up from — its sibling slot doesn't count
         // as an unexplored option (it's the one that just blew up).
         var prevID: UUID? = nil
+        // BUG FIX: defend against a parent-pointer cycle in a tampered
+        // persisted tree by tracking visited ancestors.
+        var visited: Set<UUID> = []
         while let cid = cursor, let goal = goals[cid] {
+            if !visited.insert(cid).inserted { break }
             if let prev = prevID {
                 // Check siblings of `prev` under `goal` (i.e., goal.childIDs).
                 let pendingSiblings = goal.childIDs.contains { childID in
@@ -428,11 +469,15 @@ final class GoalStack: ObservableObject {
     func renderMarkdown() -> String {
         guard let rootID, let root = goals[rootID] else { return "(no active plan)" }
         var lines: [String] = []
-        renderNode(root, depth: 0, lines: &lines)
+        // BUG FIX: visited-set guard threaded through so a cycle in `childIDs`
+        // (from a tampered persisted snapshot) does not recurse forever.
+        var visited: Set<UUID> = []
+        renderNode(root, depth: 0, lines: &lines, visited: &visited)
         return lines.joined(separator: "\n")
     }
 
-    private func renderNode(_ goal: Goal, depth: Int, lines: inout [String]) {
+    private func renderNode(_ goal: Goal, depth: Int, lines: inout [String], visited: inout Set<UUID>) {
+        if !visited.insert(goal.id).inserted { return }
         let indent = String(repeating: "  ", count: depth)
         let cursorMark = (goal.id == cursorID) ? "> " : "  "
         var line = "\(indent)\(cursorMark)\(goal.statusIcon) \(goal.description) [\(goal.id.uuidString.prefix(8))]"
@@ -441,7 +486,7 @@ final class GoalStack: ObservableObject {
         lines.append(line)
         for childID in goal.childIDs {
             if let child = goals[childID] {
-                renderNode(child, depth: depth + 1, lines: &lines)
+                renderNode(child, depth: depth + 1, lines: &lines, visited: &visited)
             }
         }
     }
@@ -452,16 +497,24 @@ final class GoalStack: ObservableObject {
     /// `AutonomousLoopSnapshot`. Returns nil if no plan is active.
     func snapshotPersistedTree() -> PersistedGoal? {
         guard let rootID, let root = goals[rootID] else { return nil }
-        return persistNode(root)
+        // BUG FIX: defend persist-time recursion against any cycle (defensive
+        // — push/pop can't create one today, but `installNode` could after a
+        // tampered-snapshot restore + snapshot round trip).
+        var visited: Set<UUID> = []
+        return persistNode(root, visited: &visited)
     }
 
-    private func persistNode(_ goal: Goal) -> PersistedGoal {
-        PersistedGoal(
+    private func persistNode(_ goal: Goal, visited: inout Set<UUID>) -> PersistedGoal {
+        visited.insert(goal.id)
+        return PersistedGoal(
             id: goal.id,
             description: goal.description,
             status: goal.status.rawValue,
             parentID: goal.parentID,
-            children: goal.childIDs.compactMap { goals[$0].map(persistNode) },
+            children: goal.childIDs.compactMap { childID -> PersistedGoal? in
+                guard !visited.contains(childID), let child = goals[childID] else { return nil }
+                return persistNode(child, visited: &visited)
+            },
             attempts: goal.attempts.map { a in
                 PersistedAttempt(
                     id: a.id,
@@ -488,7 +541,12 @@ final class GoalStack: ObservableObject {
         rootID = nil
         self.cursorID = nil
 
-        installNode(persisted)
+        // BUG FIX: visited set defends against a tampered snapshot whose
+        // children list contains a cycle or a duplicate id reference. The
+        // previous unbounded recursion would stack-overflow the main actor
+        // on a malformed snapshot.
+        var visited: Set<UUID> = []
+        installNode(persisted, visited: &visited)
         rootID = persisted.id
 
         if let cursorID, goals[cursorID] != nil {
@@ -498,13 +556,21 @@ final class GoalStack: ObservableObject {
         }
     }
 
-    private func installNode(_ persisted: PersistedGoal) {
+    private func installNode(_ persisted: PersistedGoal, visited: inout Set<UUID>) {
+        // Cycle / duplicate-id guard. First sighting wins; subsequent re-installs
+        // of the same id are ignored to keep the in-memory tree finite.
+        if !visited.insert(persisted.id).inserted { return }
+        // Pre-filter the recorded `childIDs` so we don't leave dangling
+        // references to children that the cycle guard refuses to install.
+        let safeChildIDs: [UUID] = persisted.children.compactMap { child in
+            visited.contains(child.id) ? nil : child.id
+        }
         let goal = Goal(
             id: persisted.id,
             description: persisted.description,
             status: Goal.Status(rawValue: persisted.status) ?? .pending,
             parentID: persisted.parentID,
-            childIDs: persisted.children.map(\.id),
+            childIDs: safeChildIDs,
             attempts: persisted.attempts.map { p in
                 Attempt(
                     id: p.id,
@@ -523,8 +589,8 @@ final class GoalStack: ObservableObject {
             updatedAt: persisted.updatedAt
         )
         goals[goal.id] = goal
-        for child in persisted.children {
-            installNode(child)
+        for child in persisted.children where !visited.contains(child.id) {
+            installNode(child, visited: &visited)
         }
     }
 }

@@ -285,7 +285,18 @@ struct VMPackageManagerView: View {
                         subtitle: "Type a query to search the VM's package repositories."
                     )
                 } else {
-                    Text(searchResults)
+                    // BUG FIX (the project guardrails UI anti-pattern #5): `apk search` /
+                    // `apt search` results for a short query can run to many
+                    // MB. An unbounded `Text(searchResults)` forces TextKit to
+                    // measure the whole string and stalls the layout pipeline.
+                    // Cap at 128 KB — far more than enough to scan a typical
+                    // search; the user can re-query with a narrower term for
+                    // the rest.
+                    let searchCap = 131_072
+                    let renderedResults: String = searchResults.count <= searchCap
+                        ? searchResults
+                        : String(searchResults.prefix(searchCap)) + "\n\n[Results truncated — \(searchResults.count) chars total. Narrow your query for more relevant matches.]"
+                    Text(renderedResults)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -299,7 +310,11 @@ struct VMPackageManagerView: View {
     private func performSearch() {
         guard !searchQuery.isEmpty else { return }
         isSearching = true
-        Task {
+        // BUG FIX: the prior Task closure wrote to `@State` (searchResults,
+        // isSearching) directly after the async `execute(...)` await without
+        // hopping back to the main actor. Pin the Task to MainActor so the
+        // assignments happen on the right isolation.
+        Task { @MainActor in
             let result = await packageApp.execute(ToolCall(
                 name: "packages_search",
                 arguments: ["query": .string(searchQuery)]

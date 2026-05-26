@@ -2,14 +2,17 @@ import Foundation
 
 // MARK: - FastModeToolProvider
 
-/// Exposes the `fast_mode` tool to the parent agent. Calling it decomposes
-/// the task into parallel subtasks, spawns a coordinated team of sub-agents,
-/// and returns the merged result.
+/// Exposes the `fast_mode` tool to the parent agent. Calling it dispatches
+/// the task to the fixed roster of specialist subagents defined in
+/// `FastModeRunner.defaultRoster` (Coder + Bug Hunter by default), running
+/// in parallel, and returns the merged result.
 ///
-/// This is a high-level orchestration tool — the agent decides when a task
-/// benefits from parallelism (e.g. "build a full-stack feature with tests")
-/// and delegates to fast mode. The sub-agents share the VM workspace and a
-/// scratchpad file for lightweight coordination.
+/// This is a high-level orchestration tool — the agent calls it when a task
+/// benefits from a code+audit split (e.g. "build a small web app and look
+/// for bugs in it"). The sub-agents share the workspace and a scratchpad
+/// file for lightweight coordination. To hand-pick a single specialist
+/// instead, the chat layer also exposes `/agent <name> <task>` — both code
+/// paths share the same `SubagentRegistry`.
 @MainActor
 final class FastModeToolProvider: AgentToolProvider {
     let appID = "agent_fast_mode"
@@ -29,13 +32,13 @@ final class FastModeToolProvider: AgentToolProvider {
         let schema = MCPToolHelper.schema(
             properties: [
                 "task": MCPToolHelper.stringProp(
-                    "The full task description to execute in parallel. Be detailed — each sub-agent starts with no memory of the current conversation."
+                    "The full task description to dispatch to the Fast Mode roster (Coder + Bug Hunter by default). Be detailed — each subagent starts with no memory of the current conversation."
                 ),
                 "team_size": MCPToolHelper.intProp(
-                    "Number of parallel sub-agents (1-5). Default 3 for standard tasks, up to 5 for complex multi-part tasks. Each agent costs tokens/money."
+                    "Optional cap on the number of subagents to dispatch (1-5). Defaults to the full roster length. Use 1 to force a Coder-only run."
                 ),
                 "max_turns_per_agent": MCPToolHelper.intProp(
-                    "Maximum inner model-tool-model iterations each sub-agent may run. Default 6, max 8."
+                    "Maximum inner model-tool-model iterations each subagent may run. Default 6, max 8."
                 )
             ],
             required: ["task"]
@@ -44,12 +47,13 @@ final class FastModeToolProvider: AgentToolProvider {
             MCPToolHelper.tool(
                 name: "fast_mode",
                 description: """
-                    Run a task in Fast Mode — decompose it into parallel subtasks and \
-                    execute them simultaneously with a team of sub-agents. Each agent works \
-                    on a different aspect (e.g. backend, frontend, tests) and they share the \
-                    workspace via files and a coordination scratchpad. Results are merged \
-                    into a single coherent response. Use this for complex, multi-part tasks \
-                    that benefit from parallelism. Not useful for simple single-step tasks.
+                    Run a task in Fast Mode — dispatch it to a fixed roster of specialist \
+                    subagents (Coder + Bug Hunter by default), all running in parallel and \
+                    sharing the workspace via files and a coordination scratchpad. Results \
+                    are merged into a single coherent response. Use this when the task \
+                    benefits from a code-and-audit split (e.g. "code out a website"). For \
+                    a single hand-picked specialist instead, the chat slash command \
+                    `/agent <name> <task>` runs one subagent on its own.
                     """,
                 schema: schema,
                 format: format
@@ -67,8 +71,19 @@ final class FastModeToolProvider: AgentToolProvider {
             )
         }
 
-        let teamSize = input.parameters["team_size"]?.intValue
-        let maxTurns = input.parameters["max_turns_per_agent"]?.intValue
+        // Guard against out-of-range values: ToolValue.intValue calls Int(n)
+        // on the underlying Double, which traps on NaN/Inf/values outside
+        // Int's representable range. Use safe conversion instead.
+        let teamSize = input.parameters["team_size"].flatMap { v -> Int? in
+            guard case .number(let n) = v, n.isFinite,
+                  n >= Double(Int.min), n <= Double(Int.max) else { return nil }
+            return Int(n)
+        }
+        let maxTurns = input.parameters["max_turns_per_agent"].flatMap { v -> Int? in
+            guard case .number(let n) = v, n.isFinite,
+                  n >= Double(Int.min), n <= Double(Int.max) else { return nil }
+            return Int(n)
+        }
 
         // Resolve parent IDs at call time for event back-linking.
         let parentToolCallID = input.parameters["__parent_tool_call_id__"]?.stringValue
@@ -81,6 +96,14 @@ final class FastModeToolProvider: AgentToolProvider {
             })?
             .id.uuidString
 
+        // Pass the active conversation ID through so the runner's `activeRun`
+        // state is back-linked to the right chat. The model-initiated path
+        // doesn't have a placeholder assistant message — the merged result
+        // is returned via the normal tool-result mechanism — so we leave
+        // placeholderMessageID nil. The progress view treats nil as "tool-
+        // initiated" and renders the same per-agent rows.
+        let convUUID = parentConvID.flatMap { UUID(uuidString: $0) }
+
         do {
             let result = try await runner.runTeam(
                 task: task,
@@ -88,7 +111,9 @@ final class FastModeToolProvider: AgentToolProvider {
                 maxTurnsPerAgent: maxTurns,
                 parentToolCallID: parentToolCallID,
                 parentConversationID: parentConvID,
-                parentMessageID: parentMsgID
+                parentMessageID: parentMsgID,
+                placeholderMessageID: nil,
+                conversationID: convUUID
             )
 
             // Build a structured response
@@ -140,8 +165,16 @@ final class FastModeToolProvider: AgentToolProvider {
     }
 
     func describeToolCall(_ call: ToolCall) -> String {
-        let teamSize = call.arguments["team_size"]?.intValue ?? FastModeRunner.defaultTeamSize
-        return "Fast Mode: \(teamSize)-agent parallel team"
+        let rawSize = call.arguments["team_size"]?.intValue ?? FastModeRunner.defaultTeamSize
+        let teamSize = max(0, min(rawSize, FastModeRunner.maxTeamSize))
+        let rosterNames = FastModeRunner.defaultRoster
+            .prefix(teamSize)
+            .compactMap { SubagentRegistry.find($0)?.name }
+            .joined(separator: " + ")
+        if rosterNames.isEmpty {
+            return "Fast Mode: \(teamSize)-agent parallel run"
+        }
+        return "Fast Mode: \(rosterNames) running in parallel"
     }
 
     func isReadOnly(_ toolName: String) -> Bool {

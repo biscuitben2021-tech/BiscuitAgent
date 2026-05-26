@@ -119,7 +119,7 @@ struct ClarificationBannerView: View {
     private var accentColor: Color {
         switch pending.verdict {
         case .necessary:   return Color.red
-        case .preferable:  return Color(hex: "#C89B3C")
+        case .preferable:  return DesignSystem.accent
         case .unnecessary: return Color.gray
         }
     }

@@ -1,0 +1,21 @@
+{
+  "name": "translation-mcp",
+  "version": "1.0.0",
+  "description": "Multi-language translation MCP server — provider fallback (Ollama/LibreTranslate/Google free), glossary, JSON/Markdown structure-preserving translation, n-gram language detection, SQLite cache.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "translation-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

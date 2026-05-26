@@ -1,0 +1,25 @@
+{
+  "name": "vision-analyzer-mcp",
+  "version": "1.0.0",
+  "description": "Higher-level vision analysis MCP server: screenshot understanding, OCR with layout, heuristic UI-element detection, pixel diffs, WCAG contrast, and before/after UI-state comparisons. Pairs with media-processor-mcp (which handles basic image ops).",
+  "type": "module",
+  "bin": {
+    "vision-analyzer-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "sharp": "^0.33.0",
+    "tesseract.js": "^5.1.0",
+    "pixelmatch": "^6.0.0",
+    "pngjs": "^7.0.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

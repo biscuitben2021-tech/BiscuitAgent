@@ -71,7 +71,20 @@ struct BrowserAppView: View {
                                 .font(.headline)
                                 .padding(.bottom, 4)
                         }
-                        Text(browserApp.currentContent)
+                        // BUG FIX (the project guardrails UI anti-pattern #5): rendered web
+                        // pages can run to hundreds of KB or more of text;
+                        // a single unbounded `Text(currentContent)` forces
+                        // TextKit to measure the whole string and can stall
+                        // the layout pipeline (the same failure mode the
+                        // pattern documents for tool-result panes). Cap the
+                        // rendered preview at 128 KB; `textSelection` still
+                        // copies whatever fits, and the model has full
+                        // access to the original content for follow-ups.
+                        let pageTextCap = 131_072
+                        let renderedPage: String = browserApp.currentContent.count <= pageTextCap
+                            ? browserApp.currentContent
+                            : String(browserApp.currentContent.prefix(pageTextCap)) + "\n\n[Preview truncated — \(browserApp.currentContent.count) chars total. Ask the agent to browser_read_page section by section for full content.]"
+                        Text(renderedPage)
                             .font(.system(.body, design: .monospaced))
                             .textSelection(.enabled)
                     }

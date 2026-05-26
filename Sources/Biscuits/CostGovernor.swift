@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Pricing Models
 
@@ -173,8 +176,21 @@ final class CostGovernor: ObservableObject {
     private var ledger: [CostLedgerEntry] = []
     private let ledgerCap = 5000  // rolling window — older entries dropped on save
     private var conversationTotals: [UUID: Double] = [:]
+    /// Cumulative cost per conversation that was trimmed from the ledger.
+    /// Added back into `conversationTotals` during `recomputeAggregates`
+    /// so per-conversation budget enforcement survives ledger cap trims.
+    private var trimmedConversationCosts: [UUID: Double] = [:]
     /// Conversations the user explicitly approved past their budget. Cleared on reset.
-    private var acknowledgedOverrides: Set<UUID> = []
+    /// Keyed by (conversationID, scope) so overriding a per-conversation cap
+    /// does not auto-silence subsequent daily/monthly cap trips.
+    private var acknowledgedOverrides: [UUID: Set<String>] = [:]
+    /// Start-of-day / start-of-month for the current aggregate counters. If the
+    /// clock advances past these while the app is open (common for autonomous
+    /// loops running overnight), the counters must be rolled over. Prior code
+    /// only ever re-computed at init or on `resetConversation`, so daily/monthly
+    /// budget caps read stale values across the midnight boundary.
+    private var aggregateDayStart: Date = Date.distantPast
+    private var aggregateMonthStart: Date = Date.distantPast
 
     private weak var settingsStore: BiscuitsSettingsStore?
 
@@ -209,6 +225,9 @@ final class CostGovernor: ObservableObject {
     func preflightCheck(conversationID: UUID) -> BudgetDecision {
         guard let settings = settingsStore?.settings else { return .ok }
         let mode = settings.onBudgetExceeded
+        // Before reading day/month aggregates, roll them over if the clock
+        // has crossed midnight or a month boundary since we last computed.
+        rolloverAggregatesIfNeeded()
 
         // Conversation cap
         if settings.perConversationBudgetUSD > 0 {
@@ -253,9 +272,10 @@ final class CostGovernor: ObservableObject {
         mode: BudgetExceededAction,
         conversationID: UUID
     ) -> BudgetDecision {
-        // Once the user has resumed past a pause, treat the rest of that
-        // conversation as `.warn` so we don't bounce on every iteration.
-        if acknowledgedOverrides.contains(conversationID) {
+        // Once the user has resumed past a pause for THIS scope, treat
+        // subsequent violations of the SAME scope as `.warn` so we don't
+        // bounce on every iteration. Different scopes still fire independently.
+        if acknowledgedOverrides[conversationID]?.contains(scope) == true {
             return .warn(scope: scope, current: current, limit: limit)
         }
         switch mode {
@@ -268,9 +288,11 @@ final class CostGovernor: ObservableObject {
     }
 
     /// Called when the user clicks "Resume anyway?" on a paused conversation.
-    /// Records the override so subsequent preflight checks degrade to `.warn`.
-    func acknowledgeOverride(conversationID: UUID) {
-        acknowledgedOverrides.insert(conversationID)
+    /// Records the override for the specific scope that tripped, so subsequent
+    /// preflight checks for that scope degrade to `.warn` while other scopes
+    /// (daily, monthly) can still fire independently.
+    func acknowledgeOverride(conversationID: UUID, scope: String = "this conversation") {
+        acknowledgedOverrides[conversationID, default: []].insert(scope)
         if pausedConversationID == conversationID {
             pausedConversationID = nil
         }
@@ -279,7 +301,7 @@ final class CostGovernor: ObservableObject {
     /// Forget the override for a conversation. Called when the user starts a new
     /// turn after a budget cap was raised, so a fresh pause can fire on a new violation.
     func clearOverride(conversationID: UUID) {
-        acknowledgedOverrides.remove(conversationID)
+        acknowledgedOverrides.removeValue(forKey: conversationID)
         if pausedConversationID == conversationID {
             pausedConversationID = nil
         }
@@ -310,7 +332,7 @@ final class CostGovernor: ObservableObject {
             .sorted { $0.model.count > $1.model.count }
         for candidate in candidates {
             let candidateLower = candidate.model.lowercased()
-            if normalizedModel.contains(candidateLower) || candidateLower.contains(normalizedModel) {
+            if normalizedModel.contains(candidateLower) {
                 return candidate
             }
         }
@@ -329,9 +351,22 @@ final class CostGovernor: ObservableObject {
         cacheCreationTokens: Int
     ) -> Double {
         guard let p = pricing(for: provider, model: model) else { return 0 }
-        // Anthropic-style breakdown: cache reads and cache writes are billed
-        // separately. The "regular" input bucket is the remainder.
-        let regularInput = max(0, inputTokens - cacheReadTokens - cacheCreationTokens)
+        // Provider-aware input normalization:
+        // - Anthropic reports `input_tokens` as the NON-cached portion;
+        //   cache read/creation tokens are separate, non-overlapping counters.
+        //   Subtracting them from inputTokens would floor to 0, under-billing.
+        // - OpenAI reports `prompt_tokens` as the TOTAL input; `cached_tokens`
+        //   is a subset that was a cache hit, so subtraction is correct.
+        let providerLower = provider.lowercased()
+        let providerReportsNonCachedInput = providerLower.contains("anthropic")
+            || providerLower.contains("deepseek")
+            || providerLower.contains("google")
+        let regularInput: Int
+        if providerReportsNonCachedInput {
+            regularInput = inputTokens
+        } else {
+            regularInput = max(0, inputTokens - cacheReadTokens - cacheCreationTokens)
+        }
         let cacheReadRate = p.cacheReadPerMTok ?? p.inputPerMTok
         let cacheWriteRate = p.cacheWritePerMTok ?? p.inputPerMTok
         let cost = (Double(regularInput) * p.inputPerMTok
@@ -369,9 +404,31 @@ final class CostGovernor: ObservableObject {
             cacheCreationTokens: cacheCreationTokens,
             costUSD: cost
         )
+        // BUG FIX (audit 15, HIGH): roll over BEFORE appending the new entry.
+        // The previous order was (1) append entry, (2) rollover — which calls
+        // `recomputeAggregates()` and iterates the WHOLE ledger (INCLUDING
+        // the just-appended entry) to reset `costToday`/`costThisMonth` —
+        // then (3) `costToday += cost` / `costThisMonth += cost`. On the
+        // first `recordUsage` call after midnight, the new entry contributed
+        // its cost twice and tripped the daily/monthly budget caps by exactly
+        // one turn's cost. Self-corrected on the next aggregate recompute,
+        // but any autonomous loop crossing midnight hit a spurious cap-trip
+        // at the wrong moment. Rolling over first means recompute sees only
+        // pre-existing entries and the `+=` below is the single correct update.
+        rolloverAggregatesIfNeeded()
         ledger.append(entry)
         if ledger.count > ledgerCap {
-            ledger.removeFirst(ledger.count - ledgerCap)
+            let trimCount = ledger.count - ledgerCap
+            // Accumulate trimmed entries' per-conversation cost so
+            // recomputeAggregates can restore them. Without this,
+            // conversationTotals silently shrinks on recompute and
+            // per-conversation budget caps weaken.
+            for i in 0..<trimCount {
+                if let cid = ledger[i].conversationID {
+                    trimmedConversationCosts[cid, default: 0] += ledger[i].costUSD
+                }
+            }
+            ledger.removeFirst(trimCount)
         }
         // Incremental aggregate updates so the UI updates without a full rescan.
         costThisTurn += cost
@@ -379,8 +436,7 @@ final class CostGovernor: ObservableObject {
             conversationTotals[cid, default: 0] += cost
             costThisConversation = conversationTotals[cid] ?? 0
         }
-        let now = Date()
-        if Calendar.current.isDateInToday(now) { costToday += cost }
+        costToday += cost
         costThisMonth += cost
         saveLedger()
     }
@@ -399,7 +455,7 @@ final class CostGovernor: ObservableObject {
     func resetConversation(_ conversationID: UUID) {
         conversationTotals[conversationID] = 0
         ledger.removeAll { $0.conversationID == conversationID }
-        acknowledgedOverrides.remove(conversationID)
+        acknowledgedOverrides.removeValue(forKey: conversationID)
         if pausedConversationID == conversationID { pausedConversationID = nil }
         recomputeAggregates()
         saveLedger()
@@ -497,7 +553,9 @@ final class CostGovernor: ObservableObject {
     /// Walk the ledger and rebuild every running counter from scratch. Called on
     /// init and after `resetConversation`.
     private func recomputeAggregates() {
-        var convo: [UUID: Double] = [:]
+        // Start with the cumulative per-conversation costs that were trimmed
+        // from the ledger so budget enforcement stays honest.
+        var convo: [UUID: Double] = trimmedConversationCosts
         var today: Double = 0
         var month: Double = 0
         let calendar = Calendar.current
@@ -517,6 +575,23 @@ final class CostGovernor: ObservableObject {
         self.conversationTotals = convo
         self.costToday = today
         self.costThisMonth = month
+        self.aggregateDayStart = calendar.startOfDay(for: now)
+        self.aggregateMonthStart = startOfMonth
+    }
+
+    /// Cheap rollover check called before every read/write of the day/month
+    /// counters. If wall-clock time has crossed the previously-recorded day
+    /// or month boundary, walk the ledger once to rebuild the aggregates.
+    /// This is how autonomous loops running across midnight (or month-end)
+    /// keep their budget enforcement honest without a wake-up timer.
+    private func rolloverAggregatesIfNeeded() {
+        let calendar = Calendar.current
+        let now = Date()
+        let currentDayStart = calendar.startOfDay(for: now)
+        let currentMonthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
+        if currentDayStart != aggregateDayStart || currentMonthStart != aggregateMonthStart {
+            recomputeAggregates()
+        }
     }
 
     // MARK: - Persistence
@@ -532,7 +607,12 @@ final class CostGovernor: ObservableObject {
     private func saveLedger() {
         do {
             let data = try BiscuitsStorage.makeEncoder(prettyPrinted: false).encode(ledger)
-            try data.write(to: ledgerURL, options: .atomic)
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                try data.write(to: ledgerURL, options: .atomic)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: ledgerURL.path)
         } catch {
             BiscuitsLog.storage.error("CostGovernor: failed to save ledger: \(error.localizedDescription)")
         }
@@ -555,7 +635,12 @@ final class CostGovernor: ObservableObject {
         self.pricing = table
         do {
             let data = try BiscuitsStorage.makeEncoder().encode(table)
-            try data.write(to: pricingOverrideURL, options: .atomic)
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                try data.write(to: pricingOverrideURL, options: .atomic)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: pricingOverrideURL.path)
         } catch {
             BiscuitsLog.storage.error("CostGovernor: failed to save pricing override: \(error.localizedDescription)")
         }
@@ -564,14 +649,31 @@ final class CostGovernor: ObservableObject {
     /// Fetch a pricing.json from a remote URL and overlay it on the in-memory table.
     /// Provider must serve the same `PricingTable` schema. Used by the dashboard's
     /// "Refresh prices" action — kept lightweight so it works without an API key.
+    ///
+    /// HIGH fix (H9, 2026-05-18 core-services audit): route the fetch
+    /// through `SSRFGuardedFetcher`. The function takes an arbitrary `URL`
+    /// parameter, so any future caller (UI control, slash command, self-
+    /// learned tool) that lets an LLM influence the URL would otherwise
+    /// hit `URLSession.shared`'s DNS-rebinding TOCTOU window. Routing
+    /// through the SSRF-guarded fetcher closes that window unconditionally.
+    /// The classification block in `SSRFGuardedFetcher.swift` (lines 88-92)
+    /// previously called this "hardcoded host" — that was misclassified
+    /// for the current code; reclassify under the LLM-controlled / user-
+    /// controlled bucket. Hostname validation against the private-range
+    /// table fails closed for loopback / link-local / metadata IPs.
     func refreshPricingFromRemote(url: URL) async {
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return
-            }
+            // Pricing tables are small JSON (typical ~10 KB) — cap at 256 KB
+            // to defeat a hostile or misconfigured origin returning a giant
+            // payload.
+            let request = URLRequest(url: url)
+            let (data, response) = try await SSRFGuardedFetcher.fetch(
+                request: request,
+                maxBytes: 256 * 1024
+            )
+            guard (200..<300).contains(response.statusCode) else { return }
             let table = try BiscuitsStorage.makeDecoder().decode(PricingTable.self, from: data)
-            await MainActor.run { self.updatePricing(table) }
+            self.updatePricing(table)
         } catch {
             BiscuitsLog.storage.warning("CostGovernor: remote pricing fetch failed: \(error.localizedDescription)")
         }

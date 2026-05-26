@@ -1,0 +1,22 @@
+{
+  "name": "resume-screener-mcp",
+  "version": "1.0.0",
+  "description": "Parse PDF/DOCX/TXT resumes, extract structured fields, match against a job description, and bulk-rank candidates with explainable scores.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "resume-screener-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "pdf-parse": "^1.1.1",
+    "mammoth": "^1.8.0"
+  },
+  "license": "MIT"
+}

@@ -91,7 +91,10 @@ struct MemoryRecord: Identifiable, Codable, Equatable, FetchableRecord, Persista
     ) {
         self.id = UUID().uuidString
         self.type = type
-        self.content = content
+        self.content = Redactor.scrubOrRedactSensitiveText(
+            content,
+            replacement: "[REDACTED — possible secret in memory record]"
+        )
         self.confidence = min(max(confidence, 0), 1)
         self.source = source
         self.sensitivity = sensitivity
@@ -112,7 +115,7 @@ struct MemoryRecord: Identifiable, Codable, Equatable, FetchableRecord, Persista
     /// Current effective confidence after time-based decay.
     func effectiveConfidence(at date: Date = Date()) -> Double {
         guard !isPinned, decayRate > 0 else { return confidence }
-        let daysSinceAccess = date.timeIntervalSince(lastAccessed) / 86400
+        let daysSinceAccess = max(0, date.timeIntervalSince(lastAccessed)) / 86400
         let halfLife = type.baseHalfLifeDays / decayRate
         let decayFactor = pow(0.5, daysSinceAccess / halfLife)
         return confidence * decayFactor
@@ -139,7 +142,10 @@ struct GraphEntity: Identifiable, Codable, Equatable, FetchableRecord, Persistab
     init(type: EntityType, name: String, confidence: Double, source: MemorySource, attributes: [String: String]? = nil) {
         self.id = UUID().uuidString
         self.type = type
-        self.name = name
+        self.name = Redactor.scrubOrRedactSensitiveText(
+            name,
+            replacement: "[REDACTED — possible secret in memory entity]"
+        )
         self.confidence = confidence
         self.source = source
         self.createdAt = Date()
@@ -147,7 +153,13 @@ struct GraphEntity: Identifiable, Codable, Equatable, FetchableRecord, Persistab
         self.lastUpdated = Date()
         self.clusterID = nil
         if let attributes {
-            self.attributes = try? String(data: JSONEncoder().encode(attributes), encoding: .utf8)
+            let scrubbedAttributes = attributes.mapValues {
+                Redactor.scrubOrRedactSensitiveText(
+                    $0,
+                    replacement: "[REDACTED — possible secret in memory entity attribute]"
+                )
+            }
+            self.attributes = try? String(data: JSONEncoder().encode(scrubbedAttributes), encoding: .utf8)
         } else {
             self.attributes = nil
         }
@@ -193,7 +205,7 @@ struct GraphEdge: Identifiable, Codable, Equatable, FetchableRecord, Persistable
     /// Effective strength after decay.
     func effectiveStrength(at date: Date = Date()) -> Double {
         guard decayRate > 0 else { return strength }
-        let daysSince = date.timeIntervalSince(lastReinforced) / 86400
+        let daysSince = max(0, date.timeIntervalSince(lastReinforced)) / 86400
         return strength * pow(0.95, daysSince * decayRate)
     }
 }
@@ -252,8 +264,10 @@ struct VectorRecord: Identifiable, Codable, FetchableRecord, PersistableRecord {
     }
 
     /// Decode the embedding blob back to a Float array.
+    /// Returns empty if the blob is not a valid Float array (byte count not a multiple of 4).
     var floatArray: [Float] {
-        embedding.withUnsafeBytes { ptr in
+        guard embedding.count % MemoryLayout<Float>.size == 0 else { return [] }
+        return embedding.withUnsafeBytes { ptr in
             Array(ptr.bindMemory(to: Float.self))
         }
     }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Skill Health Monitor
 //
@@ -44,12 +47,18 @@ struct SkillHealthMetrics: Codable, Identifiable {
     }
 
     var isStale: Bool {
-        guard let last = lastApplied else { return true }
+        // A skill that has NEVER been applied is not stale — it's just new.
+        // Only mark as stale if it was applied once and then not used for 30+ days.
+        guard let last = lastApplied else { return false }
         return Date().timeIntervalSince(last) > 30 * 86400
     }
 
     var isSkippedOften: Bool {
-        totalApplications > 0 && Double(skipCount) > Double(totalApplications) * 0.7
+        // Compute skip rate over all retrievals (applications + skips), not
+        // just applications alone. A skill that is only ever skipped would
+        // have totalApplications == 0 and the old formula would never fire.
+        let totalRetrievals = totalApplications + skipCount
+        return totalRetrievals > 0 && Double(skipCount) > Double(totalRetrievals) * 0.7
     }
 
     /// Health status for UI display.
@@ -156,7 +165,15 @@ final class SkillHealthMonitor: ObservableObject {
     func runHealthCheck() async {
         BiscuitsLog.learning.info("Running skill health check on \(self.metrics.count) skills")
 
-        for (key, metric) in metrics {
+        // BUG FIX: snapshot the metrics dictionary BEFORE iteration. Each
+        // callback is an `async` function that hops off the main actor; a
+        // post-hop `recordApplication` (or a callback that schedules one)
+        // would mutate `metrics` while we're iterating it, which is
+        // undefined behaviour in Swift's dictionary iteration contract and
+        // can crash with "Collection was mutated while being enumerated".
+        let snapshot = Array(metrics.values)
+        for metric in snapshot {
+            let key = metric.skillID.uuidString
             // Degraded: trigger evolution fix
             if metric.isDegraded, let callback = onDegradationDetected {
                 let context = "Success rate: \(String(format: "%.0f%%", metric.successRate * 100)), " +
@@ -210,7 +227,12 @@ final class SkillHealthMonitor: ObservableObject {
         do {
             let encoder = BiscuitsStorage.makeEncoder()
             let data = try encoder.encode(metrics)
-            try data.write(to: metricsURL, options: .atomic)
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                try data.write(to: metricsURL, options: .atomic)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: metricsURL.path)
         } catch {
             BiscuitsLog.learning.error("Failed to save health metrics: \(error.localizedDescription)")
         }

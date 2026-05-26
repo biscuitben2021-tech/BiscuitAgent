@@ -46,6 +46,10 @@ final class SelfLearningTrigger {
     private var knownWorkflowHashes: Set<String> = []
     /// Hash -> usage count for repeated pattern detection.
     private var workflowHashCounts: [String: Int] = [:]
+    /// Cap on `workflowHashCounts`/`knownWorkflowHashes` to prevent unbounded
+    /// memory growth over a long-lived desktop session. When the dict reaches
+    /// this size, the 10% least-used entries are evicted.
+    private let maxHashEntries = 10_000
 
     init(eventStore: AgentEventStore?, lessonsStore: BacktrackLessonsStore, settings: BiscuitsSettingsStore) {
         self.eventStore = eventStore
@@ -68,9 +72,14 @@ final class SelfLearningTrigger {
         var firedSignals: [TriggerSignal] = []
         var recoveryPath: [String]?
 
-        // 1. complexToolSequence: distinct tool calls >= threshold
+        // 1. complexToolSequence: total tool-call count >= threshold.
+        // BUG FIX: the comment previously said "distinct tool calls" and the
+        // code computed `distinctTools` but never used it. The trigger is
+        // firing on total count (correct for "complex sequence" semantics —
+        // a long chain of the same tool is still complex) so remove the
+        // dead `distinctTools` binding and correct the comment rather than
+        // changing behavior silently.
         let threshold = settings.settings.selfLearningTriggerThreshold
-        let distinctTools = Set(toolCalls.map(\.toolName))
         if toolCalls.count >= threshold {
             firedSignals.append(.complexToolSequence)
         }
@@ -110,6 +119,19 @@ final class SelfLearningTrigger {
         workflowHashCounts[workflowHash, default: 0] += 1
         if workflowHashCounts[workflowHash, default: 0] >= 3 {
             firedSignals.append(.repeatedPattern)
+        }
+
+        // Cap the dicts to prevent unbounded growth across days-long sessions.
+        // When we hit the cap, evict the 10% least-used entries (LFU).
+        if workflowHashCounts.count >= maxHashEntries {
+            let toDrop = workflowHashCounts
+                .sorted { $0.value < $1.value }
+                .prefix(maxHashEntries / 10)
+                .map(\.key)
+            for k in toDrop {
+                workflowHashCounts.removeValue(forKey: k)
+                knownWorkflowHashes.remove(k)
+            }
         }
 
         // 6. crossAppWorkflow: tool calls span 3+ different VM app prefixes

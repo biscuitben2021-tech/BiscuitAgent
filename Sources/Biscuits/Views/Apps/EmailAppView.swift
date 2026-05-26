@@ -268,9 +268,21 @@ struct EmailAppView: View {
             Divider()
 
             // Body
+            //
+            // BUG FIX (the project guardrails UI anti-pattern #5): email bodies — especially
+            // HTML-to-text conversions of mailing-list digests or
+            // marketing emails — can run to hundreds of KB. A single
+            // unbounded `Text(body)` forces TextKit to measure the
+            // whole string. Cap at 128 KB; `textSelection` still copies
+            // whatever fits up to the cap, and the agent can re-fetch
+            // the raw email if needed.
             if let body = emailBody {
+                let emailBodyCap = 131_072
+                let renderedBody: String = body.count <= emailBodyCap
+                    ? body
+                    : String(body.prefix(emailBodyCap)) + "\n\n[Email body truncated — \(body.count) chars total. Ask the agent to email_read with a section range for the full content.]"
                 ScrollView {
-                    Text(body)
+                    Text(renderedBody)
                         .font(.system(size: 12))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -516,7 +528,14 @@ struct ComposeEmailView: View {
         isSending = true
         sendResult = nil
 
-        Task {
+        // BUG FIX: previously this Task wrote to `@State` (`isSending`,
+        // `sendResult`) and called `dismiss()` after an `await` without
+        // hopping back to the main actor. SwiftUI requires UI state
+        // mutation on the main actor; off-actor writes work today but
+        // are undefined behaviour and trip strict-concurrency warnings.
+        // Pin the whole task to the main actor so every mutation here
+        // (including the post-sleep dismiss) is correctly isolated.
+        Task { @MainActor in
             var args: [String: ToolValue] = [
                 "to": .string(toAddress.trimmingCharacters(in: .whitespacesAndNewlines)),
                 "subject": .string(subject.trimmingCharacters(in: .whitespacesAndNewlines)),

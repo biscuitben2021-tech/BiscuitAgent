@@ -28,7 +28,17 @@ extension ChatViewModel {
                 let vmPath: String
                 switch format {
                 case .markdown, .json:
-                    let text = String(data: payload.data, encoding: .utf8) ?? ""
+                    // BUG FIX: surfacing nil decode as empty string silently
+                    // wrote a zero-byte file on the rare malformed-payload path.
+                    // Force the decode and throw a clear error if it fails so
+                    // the user sees the export "failed" toast.
+                    guard let text = String(data: payload.data, encoding: .utf8) else {
+                        throw NSError(
+                            domain: "Biscuits.Export",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "Could not decode export payload as UTF-8"]
+                        )
+                    }
                     vmPath = try await organizer.saveText(
                         kind: .export,
                         filename: payload.filename,

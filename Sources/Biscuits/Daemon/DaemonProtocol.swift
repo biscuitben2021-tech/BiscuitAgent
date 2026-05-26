@@ -330,6 +330,15 @@ enum DaemonTokenStore {
            let token = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty {
+            // BUG FIX: re-narrow perms to 0600 on every load. If a previous
+            // daemon build wrote the file with looser perms (or the user's
+            // umask was 0022 at write time), an existing token file could
+            // still be world-readable. Best-effort: ignore failure (the
+            // file's existing perms may already be 0600).
+            _ = try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o600)],
+                ofItemAtPath: path
+            )
             return token
         }
         // Generate a new token: 32 random bytes, base64-encoded.
@@ -339,12 +348,27 @@ enum DaemonTokenStore {
             throw DaemonError(code: .internalError, message: "Failed to generate auth token")
         }
         let token = Data(bytes).base64EncodedString()
-        try token.data(using: .utf8)!.write(to: URL(fileURLWithPath: path), options: [.atomic])
-        // Restrict to owner only — best-effort, ignore errors on weird filesystems.
-        _ = try? FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o600)],
-            ofItemAtPath: path
-        )
+        // Tighten umask before the atomic write so the inode is CREATED
+        // with 0600 permissions. Without this, `write(to:options:[.atomic])`
+        // first creates a temp file with the process umask (typically 0644 =
+        // world-readable), renames it into place, and only THEN gets the
+        // `setAttributes` narrowing below — leaving a small window where
+        // another local user could slurp the token off disk before the
+        // chmod lands. Same posture fix as UnixSocketTransport bind().
+        //
+        // Process-global umask serialisation via UmaskGuard: see comment
+        // in UnixSocketTransport for the race we are closing. Concurrent
+        // atomic-write sites cannot overlap and corrupt each other's mask.
+        let tokenBytes = Data(token.utf8)
+        try UmaskGuard.withTight {
+            try tokenBytes.write(to: URL(fileURLWithPath: path), options: [.atomic])
+            // Belt-and-braces: explicitly narrow in case the atomic rename
+            // inherited the destination's existing permissions on a rename-over.
+            _ = try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o600)],
+                ofItemAtPath: path
+            )
+        }
         return token
     }
 

@@ -48,21 +48,32 @@ struct PlatformMessageFormatter {
     // MARK: - Message Splitting
 
     /// Split a long message into chunks that fit within the platform's character limit.
-    /// Splits at paragraph boundaries first, then sentence boundaries, then hard limit.
+    ///
+    /// Telegram (4096) and Discord (2000) specify their caps in **UTF-16 code
+    /// units**, not Swift grapheme clusters. A message that has `text.count`
+    /// below the limit can still be rejected if it contains emoji,
+    /// combining marks, or astral-plane characters, because each extended
+    /// grapheme can occupy 2+ UTF-16 units. We therefore measure length with
+    /// `.utf16.count` throughout and still slice on `String.Index` boundaries
+    /// so we never cut mid-grapheme.
     func splitMessage(_ text: String, maxLength: Int) -> [String] {
-        guard text.count > maxLength else { return [text] }
+        guard text.utf16.count > maxLength else { return [text] }
 
         var chunks: [String] = []
         var remaining = text
 
         while !remaining.isEmpty {
-            if remaining.count <= maxLength {
+            if remaining.utf16.count <= maxLength {
                 chunks.append(remaining)
                 break
             }
 
+            // Compute the largest prefix whose UTF-16 length <= maxLength. We
+            // step backwards grapheme-by-grapheme from an upper bound, so the
+            // resulting `searchRange` is a safe substring to split within.
+            let searchRange = Self.largestPrefixUnderUTF16Limit(of: remaining, limit: maxLength)
+
             // Try to split at a paragraph boundary
-            let searchRange = remaining.prefix(maxLength)
             if let paraRange = searchRange.range(of: "\n\n", options: .backwards) {
                 let chunk = String(remaining[remaining.startIndex..<paraRange.lowerBound])
                 chunks.append(chunk.trimmedBiscuitsValue)
@@ -95,13 +106,44 @@ struct PlatformMessageFormatter {
                 continue
             }
 
-            // Absolute last resort: hard split at max length
-            let splitIndex = remaining.index(remaining.startIndex, offsetBy: maxLength)
+            // Absolute last resort: hard split at the prefix boundary we
+            // already computed to satisfy the UTF-16 limit.
+            // BUG FIX: if `searchRange` is empty (single grapheme wider than
+            // the UTF-16 limit — pathological but possible with a giant emoji
+            // composition), `splitIndex == remaining.startIndex` and the
+            // assignment to `remaining` would not advance, infinite-looping
+            // and saturating the main actor. Skip past the first character
+            // when this happens so we always make forward progress.
+            var splitIndex = searchRange.endIndex
+            if splitIndex == remaining.startIndex {
+                splitIndex = remaining.index(after: remaining.startIndex)
+            }
             chunks.append(String(remaining[remaining.startIndex..<splitIndex]))
             remaining = String(remaining[splitIndex...])
         }
 
         return chunks.filter { !$0.isEmpty }
+    }
+
+    /// Returns the largest prefix substring of `text` whose UTF-16 length is
+    /// <= `limit`. Never cuts a grapheme cluster — walks back to the previous
+    /// `Character` boundary if the hard UTF-16 offset would land mid-grapheme.
+    private static func largestPrefixUnderUTF16Limit(of text: String, limit: Int) -> Substring {
+        if text.utf16.count <= limit { return Substring(text) }
+        // Start at the UTF-16 offset and map it to a String.Index. If that
+        // index is not aligned to a Character boundary (e.g., split a surrogate
+        // pair or a grapheme cluster), walk back one grapheme at a time.
+        let utf16 = text.utf16
+        let targetUTF16 = utf16.index(utf16.startIndex, offsetBy: limit)
+        var idx: String.Index = targetUTF16.samePosition(in: text) ?? text.startIndex
+        // Walk back until we either land on startIndex or a valid Character
+        // boundary that yields a prefix still within the UTF-16 limit.
+        while idx > text.startIndex {
+            let slice = text[text.startIndex..<idx]
+            if slice.utf16.count <= limit { return slice }
+            idx = text.index(before: idx)
+        }
+        return text[text.startIndex..<text.startIndex]
     }
 
     // MARK: - Markdown Conversion

@@ -58,7 +58,11 @@ struct NotesAppView: View {
                         .foregroundColor(.secondary.opacity(0.6))
                     Spacer()
                 }
-                .frame(maxWidth: .infinity)
+                // BUG FIX (the project guardrails UI anti-pattern #7): empty state needs
+                // explicit maxHeight so the Spacers can vertically center the
+                // glyph + label instead of clustering at the top of an
+                // unbounded VStack inside the parent.
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }

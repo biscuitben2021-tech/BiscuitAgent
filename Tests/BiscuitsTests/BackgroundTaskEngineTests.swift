@@ -1,113 +1,155 @@
 import XCTest
 @testable import Biscuits
 
-/// Tests for BackgroundTaskEngine — execution mode transitions, power-state handling,
-/// and system sleep advisory logic.
-/// Priority: HIGH. Incorrect mode transitions waste battery or cause autonomous tasks to stall.
+/// Tests for `BackgroundTaskEngine` mode computation and `ExecutionMode`'s
+/// pure pacing properties.
+///
+/// We do NOT observe NSWorkspace/NSApplication/IOKit state in tests —
+/// `BackgroundTaskEngine(observeSystemState: false)` disables the system-
+/// state observers so we can drive the engine deterministically.
 @MainActor
 final class BackgroundTaskEngineTests: XCTestCase {
 
-    // MARK: - Mode Transition: Low Power on Battery
+    private func makeEngine() -> BackgroundTaskEngine {
+        BackgroundTaskEngine(
+            keepAlive: ProcessKeepAlive(),
+            observeSystemState: false
+        )
+    }
 
-    func testModeTransitionToLowPowerOnBattery() {
-        let keepAlive = ProcessKeepAlive()
-        let engine = BackgroundTaskEngine(keepAlive: keepAlive)
+    // MARK: - ExecutionMode pacing
 
-        // Start a task so mode computation is active
-        engine.taskDidStart(reason: "Test task")
+    func testInterCallDelayMatchesMode() {
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.foreground.interCallDelay, 0)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.background.interCallDelay, 0.5)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.lowPower.interCallDelay, 2.0)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.scheduled.interCallDelay, 1.0)
+    }
 
-        // The engine's mode computation logic:
-        //   if !isOnACPower -> .lowPower
-        //   if !isAppActive -> .background
-        //   else -> .foreground
-        //
-        // We verify the ExecutionMode enum's properties for low-power mode
-        let lowPower = BackgroundTaskEngine.ExecutionMode.lowPower
-        XCTAssertEqual(lowPower.interCallDelay, 2.0,
-                      "Low power mode should have 2-second inter-call delay")
-        XCTAssertEqual(lowPower.displayLabel, "Low Power")
-        XCTAssertEqual(lowPower.iconName, "leaf.fill")
+    func testUIUpdateIntervalMatchesMode() {
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.foreground.uiUpdateInterval, 0)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.background.uiUpdateInterval, 10.0)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.lowPower.uiUpdateInterval, 15.0)
+        XCTAssertEqual(BackgroundTaskEngine.ExecutionMode.scheduled.uiUpdateInterval, 30.0)
+    }
 
+    func testEveryModeHasDisplayLabelAndIcon() {
+        for mode in BackgroundTaskEngine.ExecutionMode.allCases {
+            XCTAssertFalse(mode.displayLabel.isEmpty, "\(mode) needs a displayLabel")
+            XCTAssertFalse(mode.iconName.isEmpty, "\(mode) needs an SF Symbol")
+        }
+    }
+
+    func testExecutionModeIsCodable() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for mode in BackgroundTaskEngine.ExecutionMode.allCases {
+            let data = try encoder.encode(mode)
+            let decoded = try decoder.decode(
+                BackgroundTaskEngine.ExecutionMode.self, from: data
+            )
+            XCTAssertEqual(decoded, mode)
+        }
+    }
+
+    // MARK: - Initial state
+
+    func testEngineStartsInForegroundMode() {
+        let engine = makeEngine()
+        XCTAssertEqual(engine.currentMode, .foreground)
+        XCTAssertFalse(engine.isTaskRunning)
+    }
+
+    // MARK: - Mode override
+
+    func testSetModeOverrideForcesMode() {
+        let engine = makeEngine()
+        engine.setModeOverride(.scheduled)
+        XCTAssertEqual(engine.currentMode, .scheduled)
+        // Clear override → falls back to "no task running" → foreground.
+        engine.setModeOverride(nil)
+        XCTAssertEqual(engine.currentMode, .foreground)
+    }
+
+    func testOverrideWinsOverComputedMode() {
+        let engine = makeEngine()
+        // Override → scheduled. Even after taskDidStart, the override holds.
+        engine.setModeOverride(.background)
+        engine.taskDidStart(reason: "test")
+        XCTAssertEqual(engine.currentMode, .background,
+                       "explicit override beats computed mode")
         engine.taskDidEnd()
     }
 
-    // MARK: - Mode Transition: Background on Resign
+    // MARK: - Task lifecycle drives mode
 
-    func testModeTransitionToBackgroundOnResign() {
-        let keepAlive = ProcessKeepAlive()
-        let engine = BackgroundTaskEngine(keepAlive: keepAlive)
-
-        // Verify background mode properties
-        let background = BackgroundTaskEngine.ExecutionMode.background
-        XCTAssertEqual(background.interCallDelay, 0.5,
-                      "Background mode should have 0.5-second inter-call delay")
-        XCTAssertEqual(background.uiUpdateInterval, 10.0,
-                      "Background mode should batch UI updates every 10 seconds")
-        XCTAssertEqual(background.displayLabel, "Background")
-
-        // Verify foreground mode (for comparison)
-        let foreground = BackgroundTaskEngine.ExecutionMode.foreground
-        XCTAssertEqual(foreground.interCallDelay, 0,
-                      "Foreground mode should have no inter-call delay")
-        XCTAssertEqual(foreground.uiUpdateInterval, 0,
-                      "Foreground mode should update UI in real-time")
+    func testTaskDidStartSwitchesToForegroundWhenAcPowerAndActive() {
+        let engine = makeEngine()
+        // Default state: isOnACPower=true, isAppActive=true, no override.
+        engine.taskDidStart(reason: "test")
+        XCTAssertTrue(engine.isTaskRunning)
+        XCTAssertEqual(engine.currentMode, .foreground)
+        engine.taskDidEnd()
+        XCTAssertFalse(engine.isTaskRunning)
+        XCTAssertEqual(engine.currentMode, .foreground,
+                       "no-task state always resolves to foreground")
     }
 
-    // MARK: - consumeShouldSaveAndPause Clears Advisory
+    func testTaskDidEndClearsOverride() {
+        let engine = makeEngine()
+        engine.taskDidStart(reason: "test", isScheduled: true)
+        XCTAssertEqual(engine.currentMode, .scheduled,
+                       "scheduled task starts in scheduled override")
+        engine.taskDidEnd()
+        XCTAssertEqual(engine.currentMode, .foreground,
+                       "taskDidEnd clears the scheduled override")
+    }
 
-    func testConsumeShouldSaveAndPauseClearsAdvisory() {
-        let keepAlive = ProcessKeepAlive()
-        let engine = BackgroundTaskEngine(keepAlive: keepAlive)
+    // MARK: - Advisory consumption
 
-        // Set up conditions for consumeShouldSaveAndPause to return true:
-        // - Not on AC power
-        // - No external display
-        // - lastAdvisory == .willSleep
-        //
-        // Since isOnACPower and hasExternalDisplay are read-only published properties
-        // that come from IOKit polling, we verify the method's contract by testing
-        // the advisory clearing behavior.
+    func testConsumeShouldSaveAndPauseFalseWhenAcPower() {
+        let engine = makeEngine()
+        // Default isOnACPower=true.
         engine.lastAdvisory = .willSleep
-
-        // With default state (AC power = true), consumeShouldSaveAndPause returns false
-        // because the first guard condition (!isOnACPower) fails.
-        let result = engine.consumeShouldSaveAndPause()
-        XCTAssertFalse(result,
-                      "Should return false when on AC power (even with willSleep advisory)")
-
-        // The advisory should NOT be consumed when the method returns false
-        // (the guard falls through before the nil assignment)
+        XCTAssertFalse(engine.consumeShouldSaveAndPause(),
+                       "on AC, willSleep alone is not a save-and-pause signal")
         XCTAssertEqual(engine.lastAdvisory, .willSleep,
-                      "Advisory should not be cleared when conditions aren't met")
+                       "advisory not consumed when condition fails")
     }
 
-    // MARK: - Stale Sleep Advisory Does Not Persist
+    func testConsumeShouldSaveAndPauseFalseWithoutWillSleep() {
+        let engine = makeEngine()
+        XCTAssertFalse(engine.consumeShouldSaveAndPause(),
+                       "no willSleep advisory → not a save-and-pause signal")
+    }
 
-    func testStaleSleepAdvisoryDoesNotPersist() {
-        let keepAlive = ProcessKeepAlive()
-        let engine = BackgroundTaskEngine(keepAlive: keepAlive)
+    // MARK: - SystemAdvisory equatability
 
-        // Set a willSleep advisory
-        engine.lastAdvisory = .willSleep
+    func testSystemAdvisoryEquality() {
+        XCTAssertEqual(
+            BackgroundTaskEngine.SystemAdvisory.willSleep,
+            BackgroundTaskEngine.SystemAdvisory.willSleep
+        )
+        XCTAssertEqual(
+            BackgroundTaskEngine.SystemAdvisory.batteryLow(percentRemaining: 15),
+            BackgroundTaskEngine.SystemAdvisory.batteryLow(percentRemaining: 15)
+        )
+        XCTAssertNotEqual(
+            BackgroundTaskEngine.SystemAdvisory.batteryLow(percentRemaining: 15),
+            BackgroundTaskEngine.SystemAdvisory.batteryLow(percentRemaining: 20)
+        )
+        XCTAssertNotEqual(
+            BackgroundTaskEngine.SystemAdvisory.willSleep,
+            BackgroundTaskEngine.SystemAdvisory.didWake
+        )
+    }
 
-        // System wakes up — the didWake notification sets a new advisory
-        engine.lastAdvisory = .didWake
+    // MARK: - Status description
 
-        // Verify the stale willSleep is replaced
-        XCTAssertEqual(engine.lastAdvisory, .didWake,
-                      "didWake advisory should replace willSleep")
-        XCTAssertNotEqual(engine.lastAdvisory, .willSleep,
-                         "Stale willSleep should not persist after wake")
-
-        // After the runner reads the advisory, it should be clearable
-        engine.lastAdvisory = nil
-        XCTAssertNil(engine.lastAdvisory,
-                    "Advisory should be clearable after consumption")
-
-        // Verify the advisory enum equality
-        XCTAssertEqual(BackgroundTaskEngine.SystemAdvisory.willSleep,
-                      BackgroundTaskEngine.SystemAdvisory.willSleep)
-        XCTAssertNotEqual(BackgroundTaskEngine.SystemAdvisory.willSleep,
-                         BackgroundTaskEngine.SystemAdvisory.didWake)
+    func testStatusDescriptionStartsWithModeLabel() {
+        let engine = makeEngine()
+        let desc = engine.statusDescription
+        XCTAssertTrue(desc.hasPrefix("Active"),
+                      "default mode is foreground (Active): \(desc)")
     }
 }

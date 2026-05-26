@@ -1,0 +1,24 @@
+{
+  "name": "database-bridge-mcp",
+  "version": "1.0.0",
+  "description": "Production database bridge MCP server — Postgres/MySQL/SQLite/MongoDB. Read-only-by-default, schema discovery, EXPLAIN, index suggestions, audit-logged mutations.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "database-bridge-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "pg": "^8.11.0",
+    "mysql2": "^3.6.0",
+    "better-sqlite3": "^11.0.0",
+    "mongodb": "^6.3.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

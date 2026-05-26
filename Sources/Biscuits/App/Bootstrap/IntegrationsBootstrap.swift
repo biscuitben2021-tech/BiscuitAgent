@@ -64,6 +64,35 @@ struct IntegrationsBootstrap {
         server.chatVM = chat
         server.pairingManager = pairing
 
+        // BUG FIX (2026-05-19 audit, HIGH): wire webhook-verification secrets
+        // from the Keychain-backed CredentialStore onto LocalServer BEFORE
+        // any webhook can land. Previously `LocalServer.whatsAppAppSecret`,
+        // `whatsAppVerifyToken`, and `slackSigningSecret` were declared but
+        // never assigned anywhere in `Sources/Biscuits/`. The HMAC checks
+        // and the GET-challenge constant-time compare both fail closed on
+        // an empty/nil secret, so every inbound `/webhook/whatsapp` POST
+        // was 401'd at `verifyWhatsAppSignature` before the adapter could
+        // see it. The adapter holds the same secret for its own internal
+        // check; the server's copy is the symmetric outer gate that
+        // `handleWebhook("whatsapp")` enforces before dispatch.
+        //
+        // For Slack the live impact is currently zero (the adapter ships
+        // in Socket Mode so no HTTP webhook arrives), but the moment
+        // someone adds an HTTP-event arm the missing wire-up would inherit
+        // the unwired secret and reject every legitimate event.
+        let waAppSecret = CredentialStore.shared.loadAPIKey(for: "gateway_whatsapp_app_secret") ?? ""
+        if !waAppSecret.isEmpty {
+            server.whatsAppAppSecret = waAppSecret
+        }
+        let waVerifyToken = CredentialStore.shared.loadAPIKey(for: "gateway_whatsapp_verify_token") ?? ""
+        if !waVerifyToken.isEmpty {
+            server.whatsAppVerifyToken = waVerifyToken
+        }
+        let slackSigningSecret = CredentialStore.shared.loadAPIKey(for: "gateway_slack_signing_secret") ?? ""
+        if !slackSigningSecret.isEmpty {
+            server.slackSigningSecret = slackSigningSecret
+        }
+
         if settingsStore.settings.localServerEnabled {
             Task {
                 try? server.start(port: settingsStore.settings.localServerPort)
@@ -90,6 +119,13 @@ struct IntegrationsBootstrap {
             )
             // tunnelManager is initialized on demand when webhook platforms are enabled.
             server.chatPlatformGateway = gw
+            // Wire the bridge so the post-turn artifact delivery pass can
+            // materialise agent-side workspace files (images, PDFs,
+            // archives, etc.) onto the host disk before uploading them
+            // back to the originating chat platform. The bridge is owned by
+            // VMState; the gateway holds a weak ref so the bridge can be
+            // torn down independently at app shutdown.
+            gw.agentBridge = chat.vmState?.linuxBridge
             chatPlatformGateway = gw
 
             // Start gateway if enabled.

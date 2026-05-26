@@ -36,10 +36,17 @@ struct RecoveryView: View {
             .padding(.horizontal, 24)
 
             // Error detail (collapsible)
+            // BUG FIX (the project guardrails anti-pattern #5): `error.rawDetail` is built
+            // from arbitrary Error descriptions and can carry multi-KB
+            // stack traces / response bodies. Even though the ScrollView
+            // height-clips at 80pt, TextKit still measures the intrinsic
+            // size of the inner Text, which stalls on long strings.
+            // Cap rendered text; full value remains in `error.rawDetail`
+            // and is included in any "Copy Debug Report" output.
             if let detail = error.rawDetail {
                 DisclosureGroup("Error Details") {
                     ScrollView {
-                        Text(detail)
+                        Text(Self.capForRender(detail))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -66,7 +73,19 @@ struct RecoveryView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 20)
         }
-        .frame(width: 380, height: min(400, CGFloat(200 + error.availableActions.count * 44 + (error.rawDetail != nil ? 100 : 0))))
+        // BUG FIX: `min(400, …)` clamped the sheet to AT MOST 400pt, so when
+        // many recovery actions were present the buttons at the bottom were cut
+        // off (content needed more than 400pt but height was capped to it).
+        // Use `max(400, …)` so 400pt is the FLOOR and the sheet grows as the
+        // computed content height requires.
+        .frame(width: 380, height: max(400, CGFloat(200 + error.availableActions.count * 44 + (error.rawDetail != nil ? 100 : 0))))
+    }
+
+    /// the project guardrails anti-pattern #5: cap external strings before rendering.
+    fileprivate static func capForRender(_ s: String) -> String {
+        let cap = 8_192
+        if s.count <= cap { return s }
+        return String(s.prefix(cap)) + "\n\n[Truncated — use 'Copy Debug Report' for full text]"
     }
 
     @ViewBuilder
@@ -287,7 +306,8 @@ struct RecoveryBannerView: View {
             }
 
             if showDetail, let detail = error.rawDetail {
-                Text(detail)
+                // BUG FIX (anti-pattern #5): cap raw detail rendering.
+                Text(RecoveryView.capForRender(detail))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
                     .padding(6)

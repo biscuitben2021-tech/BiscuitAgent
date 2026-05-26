@@ -57,6 +57,18 @@ final class SkillValidator {
 
     /// Run the full 5-step validation pipeline on a candidate skill.
     func validate(_ candidate: CandidateSkill) async -> ValidationResult {
+        // Step 0: Duplicate-name check against the live skill store.
+        // Hoisted out of `structuralCheck` because the store is an actor
+        // and this validator is @MainActor -- can't block synchronously.
+        // Skipped when `lineageType == .fixed`, since FIX mode saves the
+        // same manifest.name with a bumped patch version.
+        if candidate.lineageType != .fixed {
+            let existingNames = Set(await skillStore.loadAll().map { $0.name })
+            if existingNames.contains(candidate.manifest.name) {
+                return .rejected("Structural: Skill name '\(candidate.manifest.name)' already exists")
+            }
+        }
+
         // Step 1: Structural check
         if let error = structuralCheck(candidate) {
             return .rejected("Structural: \(error)")
@@ -93,9 +105,33 @@ final class SkillValidator {
         return .approved(candidate.manifest, candidate.body)
     }
 
-    /// Lightweight validation for FIX mode: only re-runs test execution, skips
-    /// structural/generalizability since the skill already passed those.
+    /// Lightweight validation for FIX mode: re-runs the structural + security
+    /// checks on the patched body. Skips the generalizability LLM step and
+    /// the duplicate-name check (same skill.name survives with a bumped
+    /// patch version). Without the structural check, a FIX loop that keeps
+    /// failing would progressively corrupt the body — dropping required
+    /// sections, blowing past description caps, or losing test cases —
+    /// because every iteration would pass.
     func validateFix(_ manifest: SkillManifest, body: String) async -> ValidationResult {
+        // Structural: required sections must still be present after the patch.
+        let bodyLower = body.lowercased()
+        for section in ["procedure", "verification"] {
+            if !bodyLower.contains(section) {
+                return .rejected("Structural: FIX patch removed required section: '\(section)'")
+            }
+        }
+        // Body must not collapse to near-empty text.
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).count < 40 {
+            return .rejected("Structural: FIX patch left body too short (<40 chars)")
+        }
+        // Description must still be non-empty and within length caps.
+        if manifest.description.trimmedBiscuitsValue.isEmpty {
+            return .rejected("Structural: FIX patch left description empty")
+        }
+        if manifest.description.count > 1024 {
+            return .rejected("Structural: FIX patch description exceeds 1024 chars")
+        }
+        // Security regressions from the patch are non-negotiable.
         if let violation = securityScan(body) {
             return .rejected("Security: \(violation)")
         }
@@ -136,13 +172,8 @@ final class SkillValidator {
             return "Fewer than 2 test cases provided (\(candidate.testCases.count))"
         }
 
-        // No duplicate name in store
-        let existingNames = Set<String>()
-        // Async check would require refactoring; do a best-effort sync check
-        // by relying on the store's loadAll being called upstream.
-        if existingNames.contains(name) {
-            return "Skill name '\(name)' already exists"
-        }
+        // Duplicate-name check lives in `validate(_:)` because it needs
+        // to await the SkillStore actor; see Step 0 there.
 
         return nil
     }
@@ -164,8 +195,11 @@ final class SkillValidator {
         ("ignore previous instructions", "Prompt injection marker"),
         ("ignore all instructions", "Prompt injection marker"),
         ("disregard.*instructions", "Prompt injection marker"),
-        // Destructive commands
-        ("rm\\s+-rf\\s+/[^r]", "Recursive delete from root"),
+        // Destructive commands -- two-pattern split covers bare `rm -rf /`
+        // AND `rm -rf /<anything>` without the prior broken `[^r]` carve-out
+        // that silently greenlit `rm -rf /root` and `rm -rf /`.
+        ("rm\\s+-rf\\s+/(\\s|$)", "Recursive delete from root"),
+        ("rm\\s+-rf\\s+/[^\\s]", "Recursive delete from an absolute path"),
         ("mkfs\\.", "Filesystem format command"),
         ("DROP\\s+TABLE", "SQL DROP TABLE"),
         ("DROP\\s+DATABASE", "SQL DROP DATABASE"),

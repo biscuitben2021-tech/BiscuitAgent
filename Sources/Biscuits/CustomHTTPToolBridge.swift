@@ -9,6 +9,16 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
     let manifest: CustomToolManifest
     let appID: String
 
+    /// Set by `CustomToolManager.start(_:)` so self-learn-built tools (which
+    /// declare `secretSource = .workspaceAgentTools(keyName:)`) can read
+    /// their secret from the workspace `Credentials/AgentTools/<id>/<key>.enc`
+    /// vault via `CredentialsLock.readToolSecret`. Legacy `.keychain`
+    /// manifests don't need this — `SelfLearnSecretBridge.fetchSecret` only
+    /// dereferences `lock` for the workspace-agent-tools arm; if `nil`,
+    /// that arm returns `nil` and the bridge falls through to no-auth (the
+    /// same fallback as a missing keychain secret today).
+    weak var credentialsLock: CredentialsLock?
+
     var providedToolNames: [String] {
         manifest.tools.map { CustomToolManifest.qualifiedName(manifestID: manifest.id, actionName: $0.name) }
     }
@@ -63,6 +73,18 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
         return action.method.isReadOnly
     }
 
+    /// CustomHTTPToolBridge owns the manifest, which declares the HTTP method
+    /// for every action. That's authoritative knowledge of mutation status —
+    /// `isReadOnly` returns `true` for GET/HEAD, `false` for POST/PUT/PATCH/
+    /// DELETE. Without this opt-in, the `custom__*__*` catch-all matrix rule
+    /// (`.auto`) would let a user-defined POST endpoint with a read-sounding
+    /// action name (e.g. `get_user_admin`) silently auto-execute. With it,
+    /// the router's defense-in-depth check escalates any non-read-only
+    /// custom HTTP tool to `.confirm` regardless of name.
+    func reportsAuthoritativeMutationStatus(for toolName: String) -> Bool {
+        action(for: toolName) != nil
+    }
+
     func describeToolCall(_ call: ToolCall) -> String {
         if let action = action(for: call.name) {
             return "[\(manifest.name)] \(action.method.rawValue) \(action.name)"
@@ -105,7 +127,33 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
             var items: [URLQueryItem] = components.queryItems ?? []
             for p in action.parameters where !templatedNames.contains(p.name) {
                 guard let raw = call.arguments[p.name] else { continue }
-                items.append(URLQueryItem(name: p.name, value: raw.description))
+                // Scalars go through `stringValue` (the precise value the
+                // LLM sent) rather than `.description` (which coerces
+                // booleans and null). Arrays expand to repeated
+                // `?name=a&name=b` params — the de-facto standard for most
+                // REST APIs. Objects are JSON-encoded so nested payloads
+                // round-trip instead of serializing as the
+                // CustomStringConvertible `"{k: v}"` blob that no server
+                // accepts. (Fix for H2.)
+                switch raw {
+                case .string(let s):
+                    items.append(URLQueryItem(name: p.name, value: s))
+                case .number:
+                    items.append(URLQueryItem(name: p.name, value: Self.queryScalar(for: raw)))
+                case .boolean(let b):
+                    items.append(URLQueryItem(name: p.name, value: b ? "true" : "false"))
+                case .null:
+                    items.append(URLQueryItem(name: p.name, value: nil))
+                case .array(let arr):
+                    for element in arr {
+                        items.append(URLQueryItem(name: p.name, value: Self.queryScalar(for: element)))
+                    }
+                case .object:
+                    if let encoded = try? JSONSerialization.data(withJSONObject: raw.jsonObject),
+                       let s = String(data: encoded, encoding: .utf8) {
+                        items.append(URLQueryItem(name: p.name, value: s))
+                    }
+                }
             }
             if !items.isEmpty { components.queryItems = items }
         } else {
@@ -157,27 +205,78 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
         }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        // 4) Auth from the Keychain — secrets never live in the manifest JSON
+        // 4) Auth — routed through `SelfLearnSecretBridge` so the secret can
+        // come from either the legacy macOS Keychain (user-driven Custom
+        // Tools settings panel) or the workspace `Credentials/AgentTools/`
+        // vault (self-learn-built tools, Killer Feature 1). The bridge's
+        // `.keychain` arm is byte-equivalent to the prior inline
+        // `CredentialStore.shared.loadAPIKey(for: "custom_tool_\(manifest.id)")`
+        // call, so existing manifests behave identically. The
+        // `.workspaceAgentTools` arm only fires for self-learn manifests
+        // and gracefully returns nil when `credentialsLock` is unwired —
+        // same fallback as a missing keychain secret today (no-auth
+        // request goes out, upstream API returns 401/403 if it cared).
         switch manifest.auth.type {
         case .none:
             break
         case .apiKey:
             if let header = manifest.auth.header,
-               let secret = KeychainHelper.shared.loadAPIKey(for: "custom_tool_\(manifest.id)"),
+               let secret = SelfLearnSecretBridge.fetchSecret(for: manifest, lock: credentialsLock),
                !secret.isEmpty {
                 request.setValue(secret, forHTTPHeaderField: header)
             }
         case .bearer:
-            if let secret = KeychainHelper.shared.loadAPIKey(for: "custom_tool_\(manifest.id)"),
+            if let secret = SelfLearnSecretBridge.fetchSecret(for: manifest, lock: credentialsLock),
                !secret.isEmpty {
                 request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
             }
         }
 
-        // 5) Run it
+        // 5) Run it through SSRFGuardedFetcher so the request can't be
+        //    DNS-rebound after the SSRF preflight already approved a public
+        //    IP for the host. Custom HTTP tools take agent-controlled paths
+        //    (and sometimes agent-controlled hosts via path-template
+        //    substitution), so they're exactly the surface the rebinding
+        //    attack targets — we resolve once and pin the connection to
+        //    the validated IP literal.
+        //
+        // EgressLog wiring: every other agent-controlled URL call site uses
+        // `URLSession.shared.loggedData(...)` so the request appears in
+        // `EgressLog`. `SSRFGuardedFetcher.fetch` does NOT call EgressLog
+        // internally (as of the bug-audit on 2026-05-18), so we explicitly
+        // record the request here on both success and failure paths.
+        // Without this hook, every user-defined-REST-tool request — and
+        // every self-learn-built tool — would be invisible to the security
+        // audit log, which is exactly the surface an audit log most wants
+        // to see. A compromised manifest firing hundreds of requests to an
+        // attacker-controlled host would otherwise show up nowhere in
+        // `egress.db`. Cross-folder cleanup deferred: a follow-up pass
+        // should thread `tool:` / `conversationID:` into
+        // `SSRFGuardedFetcher.fetch` itself so every internal call site
+        // logs uniformly; for now the explicit call here gives us full
+        // audit coverage for the agent-authored tool surface.
+        let toolName = "custom_http:\(manifest.id):\(action.name)"
+        let startTime = Date()
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let (data, response) = try await SSRFGuardedFetcher.fetch(
+                request: request,
+                maxBytes: 1 * 1_048_576, // 1 MB cap is plenty for REST responses
+                maxRedirects: 5,
+                timeout: 30
+            )
+            let durationMs = Date().timeIntervalSince(startTime) * 1000
+            EgressLog.shared.recordHTTP(
+                request: request,
+                response: response,
+                bytesUp: request.httpBody?.count,
+                bytesDown: data.count,
+                tool: toolName,
+                conversationID: nil,
+                durationMs: durationMs,
+                risk: .tool,
+                error: nil
+            )
+            let statusCode = response.statusCode
             let body = String(data: data, encoding: .utf8) ?? "<binary response, \(data.count) bytes>"
             let truncated = String(body.prefix(8000))
 
@@ -191,11 +290,50 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
                 )
             }
         } catch {
+            let durationMs = Date().timeIntervalSince(startTime) * 1000
+            EgressLog.shared.recordHTTP(
+                request: request,
+                response: nil,
+                bytesUp: request.httpBody?.count,
+                bytesDown: nil,
+                tool: toolName,
+                conversationID: nil,
+                durationMs: durationMs,
+                risk: .tool,
+                error: error
+            )
             return ToolResultPayload(
                 toolCallID: call.id,
                 content: "Request failed: \(error.localizedDescription)",
                 isError: true
             )
+        }
+    }
+
+    /// Render a single `ToolValue` as a scalar query-string value. Used when
+    /// expanding an array into repeated `?name=v&name=v` params; non-scalar
+    /// elements fall back to their JSON encoding so they still survive the
+    /// round trip instead of silently dropping.
+    private static func queryScalar(for value: ToolValue) -> String? {
+        switch value {
+        case .string(let s): return s
+        case .number(let n):
+            // Guard the `Int(n)` branch against NaN/Inf/out-of-range doubles —
+            // `Int(Double.nan)` and `Int(.infinity)` trap in debug and wrap
+            // unpredictably in release. Non-finite values serialize as empty
+            // (no sane API accepts NaN in a query param).
+            guard n.isFinite else { return "" }
+            if n.truncatingRemainder(dividingBy: 1) == 0,
+               n >= Double(Int.min), n <= Double(Int.max) {
+                return String(Int(n))
+            }
+            return String(n)
+        case .boolean(let b): return b ? "true" : "false"
+        case .null: return nil
+        case .array, .object:
+            if let encoded = try? JSONSerialization.data(withJSONObject: value.jsonObject),
+               let s = String(data: encoded, encoding: .utf8) { return s }
+            return nil
         }
     }
 
@@ -220,16 +358,62 @@ final class CustomHTTPToolBridge: VMAppToolProvider {
     /// Replace `{param}` placeholders in `template` with the corresponding
     /// argument value (URL-escaped). Missing arguments are replaced with empty
     /// strings rather than failing — the server will surface the issue.
+    ///
+    /// Rendering rules mirror `queryScalar` (fix #29) so booleans, numbers,
+    /// arrays, and objects round-trip predictably instead of being coerced
+    /// through `CustomStringConvertible.description` (which produces
+    /// Swift-style `"[1, 2]"` blobs that no REST API understands).
+    ///
+    /// Security: the URL-escape set is now `.urlPathAllowed` MINUS `/` and
+    /// `.` so that LLM-supplied path values can't smuggle `..` path-traversal
+    /// segments into the REST URL (e.g. `{user_id}=../admin`). Callers that
+    /// legitimately need sub-path segments must template them explicitly:
+    /// `/users/{id}/{scope}` rather than a single `{path}` placeholder.
     private func substitute(template: String, args: [String: ToolValue]) -> String {
         var out = template
         for (key, value) in args {
             let token = "{\(key)}"
             guard out.contains(token) else { continue }
-            let escaped = value.description.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+            let rendered = Self.pathSegmentString(for: value)
+            let escaped = rendered.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedChars) ?? ""
             out = out.replacingOccurrences(of: token, with: escaped)
         }
         return out
     }
+
+    /// Scalar rendering for a path-template value. Matches `queryScalar`
+    /// semantics: integer-valued doubles render without the `.0` tail, nulls
+    /// become empty strings (the token still gets removed), arrays/objects
+    /// JSON-encode. Upstream callers rarely pass structured values here but
+    /// we fail-safe rather than calling `.description`.
+    private static func pathSegmentString(for value: ToolValue) -> String {
+        switch value {
+        case .string(let s): return s
+        case .number(let n):
+            guard n.isFinite else { return "" }
+            if n.truncatingRemainder(dividingBy: 1) == 0,
+               n >= Double(Int.min), n <= Double(Int.max) {
+                return String(Int(n))
+            }
+            return String(n)
+        case .boolean(let b): return b ? "true" : "false"
+        case .null: return ""
+        case .array, .object:
+            if let encoded = try? JSONSerialization.data(withJSONObject: value.jsonObject),
+               let s = String(data: encoded, encoding: .utf8) { return s }
+            return ""
+        }
+    }
+
+    /// `.urlPathAllowed` minus `/`, `.`, and `%` to defeat path traversal and
+    /// double-encoding tricks. Encoding `%` forces any `%2e%2e` that slips in
+    /// to become `%252e%252e`, which the target server will not decode as
+    /// `..` on a single pass.
+    private static let pathSegmentAllowedChars: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/.%")
+        return set
+    }()
 }
 
 // MARK: - String trimming helpers (file-private)

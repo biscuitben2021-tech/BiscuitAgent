@@ -16,15 +16,25 @@ struct PluginManifest: Codable, Identifiable, Equatable {
     var envVarKeys: [String]          // Required environment variable names (e.g. ["GITHUB_TOKEN"])
     var requiredPermissions: [String] // Tool categories the plugin needs
     var transportMode: MCPTransportMode // How to communicate with this server
+    /// When non-nil, points at an absolute filesystem path to a Node.js
+    /// entrypoint shipped INSIDE the .app bundle (typically resolved from
+    /// `Bundle.module.url(forResource:..., subdirectory: "BundledMCPTools/<id>/src/index.js")`).
+    /// `PluginExecutor.start` switches to a writable runtime mirror when
+    /// this is set, installs declared npm dependencies there, then launches
+    /// `node <runtime>/src/index.js`.
+    /// Optional + default-nil so existing on-disk manifest JSONs keep decoding.
+    var bundledLocalPath: String?
 
     init(id: String, name: String, version: String = "1.0.0",
          mcpPackageID: String, transportType: PluginTransportType = .stdio,
          envVarKeys: [String] = [], requiredPermissions: [String] = [],
-         transportMode: MCPTransportMode = .stdio) {
+         transportMode: MCPTransportMode = .stdio,
+         bundledLocalPath: String? = nil) {
         self.id = id; self.name = name; self.version = version
         self.mcpPackageID = mcpPackageID; self.transportType = transportType
         self.envVarKeys = envVarKeys; self.requiredPermissions = requiredPermissions
         self.transportMode = transportMode
+        self.bundledLocalPath = bundledLocalPath
     }
 
     /// Create a manifest from a gallery entry.
@@ -34,6 +44,25 @@ struct PluginManifest: Codable, Identifiable, Equatable {
             id: gallery.id,
             name: gallery.name,
             mcpPackageID: pkg
+        )
+    }
+
+    /// Create a manifest for a server bundled inside the .app at
+    /// `Resources/BundledMCPTools/<id>/`. `mcpPackageID` is reused as the
+    /// short-name of the npm package the source declares (read from the
+    /// server's package.json) so existing UI surfaces that key off it
+    /// continue to work; the actual launch path is taken from `bundledLocalPath`.
+    static func bundled(id: String, name: String, packageName: String,
+                        entrypointPath: String, envVarKeys: [String] = []) -> PluginManifest {
+        PluginManifest(
+            id: id,
+            name: name,
+            mcpPackageID: packageName,
+            transportType: .stdio,
+            envVarKeys: envVarKeys,
+            requiredPermissions: [],
+            transportMode: .stdio,
+            bundledLocalPath: entrypointPath
         )
     }
 }

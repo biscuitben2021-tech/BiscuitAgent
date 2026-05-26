@@ -23,7 +23,13 @@ struct ConversationCompareView: View {
             commonHistoryToggle
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                // BUG FIX: use LazyVStack so long conversations don't
+                // eagerly materialize every row of common history + every
+                // diverged row at mount time. The original VStack would
+                // measure all children up-front, which on long conversations
+                // (hundreds of messages of common history) could push layout
+                // through the white-screen regression threshold.
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if showCommonHistory {
                         commonHistorySection
                         Divider().padding(.vertical, 6)
@@ -43,7 +49,7 @@ struct ConversationCompareView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.triangle.branch")
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Compare conversations")
                     .font(.headline)
@@ -86,8 +92,17 @@ struct ConversationCompareView: View {
 
     @ViewBuilder
     private var commonHistorySection: some View {
+        // BUG FIX: `Array.prefix(through:)` traps when the index is out of
+        // bounds. When `comparison.parentAnchorIndex` is nil (legacy fork
+        // without an anchor, anchor referencing a message that was edited
+        // away, or a comparison built programmatically with `anchorMessageID:
+        // nil`), `pAnchor` was `-1`, `max(-1, 0)` was `0`, and `prefix(through:
+        // 0)` then crashed when `parent.messages` was empty. Without an
+        // anchor there IS no common history — show none.
         let pAnchor = comparison.parentAnchorIndex ?? -1
-        let common = Array(comparison.parent.messages.prefix(through: max(pAnchor, 0)))
+        let common: [AssistantMessage] = pAnchor >= 0
+            ? Array(comparison.parent.messages.prefix(pAnchor + 1))
+            : []
         VStack(alignment: .leading, spacing: 4) {
             Text("COMMON HISTORY")
                 .font(.system(size: 9, weight: .bold))
@@ -100,6 +115,8 @@ struct ConversationCompareView: View {
                     Text(msg.text.prefix(180))
                         .font(.system(size: 11))
                         .foregroundColor(.primary.opacity(0.85))
+                        .lineLimit(3)
+                        .truncationMode(.tail)
                     Spacer(minLength: 0)
                 }
                 .padding(6)
@@ -110,14 +127,41 @@ struct ConversationCompareView: View {
 
     // MARK: - Diverged Section
 
+    /// Identifiable wrapper for a single row of the diverged section so
+    /// `ForEach` keys rows by stable message UUIDs instead of array offset.
+    private struct DivergedRowEntry: Identifiable {
+        let id: String
+        let index: Int
+        let row: (parent: AssistantMessage?, fork: AssistantMessage?)
+    }
+
+    private var divergedIdentifiableRows: [DivergedRowEntry] {
+        comparison.divergedRows.enumerated().map { index, row in
+            // Composite id: both message UUIDs, falling back to the row
+            // index for rows where both sides are nil (defensive — the
+            // upstream `divergedRows` never emits double-nil rows today).
+            let pPart = row.parent?.id.uuidString ?? "_"
+            let fPart = row.fork?.id.uuidString ?? "_"
+            let id = (pPart == "_" && fPart == "_") ? "row\(index)" : "\(pPart)|\(fPart)"
+            return DivergedRowEntry(id: id, index: index, row: row)
+        }
+    }
+
     private var divergedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 columnTitle(comparison.parent, label: "PARENT")
                 columnTitle(comparison.fork, label: "FORK")
             }
-            ForEach(Array(comparison.divergedRows.enumerated()), id: \.offset) { index, row in
-                rowView(row: row, rowIndex: index)
+            // BUG FIX: `id: \.offset` keyed each row by its position, so
+            // when either side gained or lost a message the offsets stayed
+            // the same but the content at each offset shifted. SwiftUI then
+            // reused state across content changes (and replayed transition
+            // animations for the wrong row). Wrap each diverged tuple in an
+            // identifiable shell keyed by the underlying message UUIDs so
+            // SwiftUI tracks identity correctly across mutations.
+            ForEach(divergedIdentifiableRows) { entry in
+                rowView(row: entry.row, rowIndex: entry.index)
             }
             if comparison.divergedRows.isEmpty {
                 Text("Both sides are identical past the branch anchor.")
@@ -171,7 +215,20 @@ struct ConversationCompareView: View {
                         .foregroundColor(.secondary.opacity(0.6))
                     Spacer(minLength: 0)
                 }
-                Text(msg.text.isEmpty ? "(no text)" : msg.text)
+                // BUG FIX (the project guardrails UI anti-pattern #5): assistant or user
+                // messages with quoted tool output can run to tens of KB.
+                // The compare view renders TWO of these side-by-side per
+                // row; a 100 KB message on each side would double the
+                // layout cost. Cap at 32 KB per side — plenty to see the
+                // diff intent at a glance; the full text lives in the
+                // original conversation.
+                let compareTextCap = 32_768
+                let renderedCompare: String = {
+                    if msg.text.isEmpty { return "(no text)" }
+                    if msg.text.count <= compareTextCap { return msg.text }
+                    return String(msg.text.prefix(compareTextCap)) + "\n\n[Preview truncated — \(msg.text.count) chars total.]"
+                }()
+                Text(renderedCompare)
                     .font(.system(size: 12))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -198,13 +255,13 @@ struct ConversationCompareView: View {
         guard let other = otherSide else {
             // One side has a message the other doesn't — divergence.
             return side == .parent
-                ? Color.blue.opacity(0.08)
-                : Color(hex: "#C89B3C").opacity(0.10)
+                ? DesignSystem.ivory.opacity(0.7)
+                : DesignSystem.accent.opacity(0.10)
         }
         if other.text == msg.text { return Color.secondary.opacity(0.05) }
         return side == .parent
-            ? Color.blue.opacity(0.08)
-            : Color(hex: "#C89B3C").opacity(0.10)
+            ? DesignSystem.ivory.opacity(0.7)
+            : DesignSystem.accent.opacity(0.10)
     }
 
     // MARK: - Footer
@@ -244,7 +301,7 @@ struct ForkCloseSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.title2)
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Close fork")
                         .font(.headline)
@@ -269,7 +326,7 @@ struct ForkCloseSheet: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C89B3C"))
+                .tint(DesignSystem.accent)
 
                 Divider().padding(.vertical, 4)
 

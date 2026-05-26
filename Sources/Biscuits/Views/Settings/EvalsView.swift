@@ -266,9 +266,14 @@ struct EvalsView: View {
             }
             Divider()
             Text("Final assistant text").font(.subheadline.bold())
-            Text(result.capture.finalAssistantText.isEmpty ? "(empty)" : result.capture.finalAssistantText)
+            // BUG FIX (anti-pattern #5): cap rendered assistant text — eval
+            // outputs can run into hundreds of KB and stall TextKit.
+            Text(result.capture.finalAssistantText.isEmpty
+                 ? "(empty)"
+                 : capForRender(result.capture.finalAssistantText))
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             Divider()
             HStack {
                 statRow("Duration", String(format: "%.2fs", result.capture.durationSeconds))
@@ -303,6 +308,14 @@ struct EvalsView: View {
         }
     }
 
+    /// the project guardrails anti-pattern #5: cap rendered text so multi-MB outputs can't
+    /// stall TextKit. Preserves textSelection for the truncated prefix.
+    private func capForRender(_ s: String) -> String {
+        let cap = 32_768
+        if s.count <= cap { return s }
+        return String(s.prefix(cap)) + "\n\n[Truncated — open the saved report for full text]"
+    }
+
     private func runSuite() {
         guard !cases.isEmpty else { return }
         guard settingsStore.settings.isModelConfigured else {
@@ -318,10 +331,15 @@ struct EvalsView: View {
         selectedResult = nil
 
         let runner = EvalRunner(assistantService: assistantService, settingsStore: settingsStore)
+        // BUG FIX: hop to MainActor for @State mutation — the runner invokes
+        // this callback from its async task and we must not poke @State off
+        // the main actor (purple runtime warnings + visual glitches).
         runner.onCaseComplete = { idx, total, _ in
-            self.completed = idx
-            self.total = total
-            self.progressText = "Running \(idx)/\(total)…"
+            Task { @MainActor in
+                self.completed = idx
+                self.total = total
+                self.progressText = "Running \(idx)/\(total)…"
+            }
         }
         self.runner = runner
 

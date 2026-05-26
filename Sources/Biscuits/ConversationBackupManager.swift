@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Manages conversation backups. Zips all conversation JSON files into timestamped
 /// archives in ~/Library/Application Support/Biscuits/v2/Backups/.
@@ -17,7 +20,7 @@ actor ConversationBackupManager {
 
     /// Create a backup of all conversations. Returns the backup URL on success.
     @discardableResult
-    func backupNow() throws -> URL {
+    func backupNow() async throws -> URL {
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: conversationsDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
         let jsonFiles = files.filter { $0.pathExtension == "json" }
@@ -28,24 +31,38 @@ actor ConversationBackupManager {
         let backupName = "backup_\(timestamp)"
         let tempDir = fm.temporaryDirectory.appendingPathComponent(backupName, isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        // Guarantee cleanup on every exit path. The previous code only
+        // called `fm.removeItem` after `process.waitUntilExit()`, so any
+        // `copyItem` / `process.run()` throw left the temp dir behind.
+        // With hundreds of multi-MB conversation JSONs that's a real disk
+        // leak; worse, the orphaned tree under `/var/folders/.../T/` has
+        // the same plaintext conversation content the user asked to back
+        // up and is never reaped until the OS scrubs its temp dir on boot.
+        defer { try? fm.removeItem(at: tempDir) }
 
         // Copy all conversation JSONs to temp dir
         for file in jsonFiles {
             try fm.copyItem(at: file, to: tempDir.appendingPathComponent(file.lastPathComponent))
         }
 
-        // Create ZIP using /usr/bin/ditto (available on all macOS)
+        // Create ZIP using /usr/bin/ditto (available on all macOS).
+        // BUG FIX: previously spawned `Process()` directly + `waitUntilExit()`
+        // without draining stdout/stderr — ditto on large archives can write
+        // progress diagnostics to stderr and fill the 16-64 KB pipe buffer,
+        // hanging the parent on `waitUntilExit()` forever. Route through
+        // `ProcessRunner.runCapturing` which drains both pipes concurrently
+        // (matches the project-wide ProcessRunner discipline from the project guardrails).
         let zipURL = backupsDir.appendingPathComponent("\(backupName).zip")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-c", "-k", "--sequesterRsrc", tempDir.path, zipURL.path]
-        try process.run()
-        process.waitUntilExit()
-
-        // Clean up temp dir
-        try? fm.removeItem(at: tempDir)
-
-        guard process.terminationStatus == 0 else {
+        let result: ProcessRunner.Result
+        do {
+            result = try await ProcessRunner.runCapturing(
+                executable: "/usr/bin/ditto",
+                arguments: ["-c", "-k", "--sequesterRsrc", tempDir.path, zipURL.path]
+            )
+        } catch {
+            throw BackupError.zipFailed
+        }
+        guard result.exitCode == 0 else {
             throw BackupError.zipFailed
         }
 
@@ -120,19 +137,25 @@ actor ConversationBackupManager {
     }
 
     /// Restore conversations from a backup ZIP. Merges by ID — skips if a newer version exists.
-    func restoreFromBackup(url: URL) throws -> Int {
+    func restoreFromBackup(url: URL) async throws -> Int {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("restore_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        // Unzip
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", url.path, tempDir.path]
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw BackupError.unzipFailed }
+        // Unzip via ProcessRunner so stdout/stderr are drained concurrently —
+        // ditto on damaged archives can produce verbose stderr that would
+        // otherwise fill the pipe buffer and hang `waitUntilExit()` forever.
+        let result: ProcessRunner.Result
+        do {
+            result = try await ProcessRunner.runCapturing(
+                executable: "/usr/bin/ditto",
+                arguments: ["-x", "-k", url.path, tempDir.path]
+            )
+        } catch {
+            throw BackupError.unzipFailed
+        }
+        guard result.exitCode == 0 else { throw BackupError.unzipFailed }
 
         let decoder = BiscuitsStorage.makeDecoder()
         var restoredCount = 0
@@ -166,7 +189,30 @@ actor ConversationBackupManager {
                     continue
                 }
             }
-            try? data.write(to: destPath, options: .atomic)
+            // TOCTOU guard (matches fix #113): narrow restored conversation
+            // birth mode to 0600. Restore writes a full transcript JSON that
+            // mirrors the primary conversation store — same exposure class.
+            // umask restore MUST be in a defer — if a future edit adds any
+            // throw between the umask narrow and the restore (or if
+            // `try? data.write` is upgraded to `try`), the process umask
+            // would be permanently narrowed and every subsequent write in
+            // this process would birth 0600. Putting it in defer survives
+            // those edits.
+            // Propagate write failures rather than silently incrementing the
+            // restored count. Disk-full / permission-denied previously
+            // produced a "restored N" success message while the file was
+            // never written.
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                do {
+                    try data.write(to: destPath, options: .atomic)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destPath.path)
+                } catch {
+                    BiscuitsLog.storage.warning("Failed to restore conversation \(conv.id.uuidString): \(error.localizedDescription)")
+                    continue
+                }
+            }
             restoredCount += 1
         }
 

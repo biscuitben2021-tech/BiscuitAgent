@@ -105,8 +105,8 @@ final class VMDatabaseApp: VMApp, ObservableObject {
 
     /// Resolve a user-supplied database path. Absolute paths are validated
     /// against a blocklist of known sensitive databases; bare names land
-    /// under the managed databases directory and get a `.db` extension if
-    /// missing.
+    /// under the workspace `Downloads/` directory and get a `.db` extension
+    /// if missing.
     private func resolveDatabasePath(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -121,13 +121,43 @@ final class VMDatabaseApp: VMApp, ObservableObject {
             return Self.databasesDirectory.appendingPathComponent("_blocked_.db").path
         }
 
+        // BUG FIX (write-to-Downloads contract, WorkspaceHandle.swift:203-217):
+        // bare-name db_open calls previously landed under
+        // `~/Library/Application Support/Biscuits/v2/Databases/` — a path
+        // completely outside the user's visible workspace. Every sibling
+        // creation tool (`files_write`, `notes_create`, `code_create`,
+        // `image_generate`) now routes bare filenames to
+        // `<workspace>/Downloads/` per the WorkspaceHandle default-write-
+        // path rule. Aligning db_open here means a user who runs
+        // `db_open "notes"` finds `notes.db` in their workspace's
+        // Downloads folder alongside every other agent-dropped file,
+        // instead of having to know about an App Support path they
+        // can't see without Finder's "Go to Folder" dialog.
+        //
+        // We resolve the agent-facing VM path `/root/Workspace/Downloads/<name>`
+        // (the same path `VMFilesApp.downloadsVMPath` emits for sibling
+        // tools) through `AgentOSPaths.hostURL` so the translation to the
+        // host URL respects the current root and the legacy `/root/` ->
+        // `/home/` rewrite. GRDB opens the returned host path directly.
         let resolved: String
         if trimmed.hasPrefix("/") {
             resolved = trimmed
         } else {
             var name = trimmed.isEmpty ? "scratch" : trimmed
             if (name as NSString).pathExtension.isEmpty { name += ".db" }
-            resolved = Self.databasesDirectory.appendingPathComponent(name).path
+            // `VMFilesApp.downloadsVMPath` strips separators/`..`/leading
+            // dots via its shared sanitizer, so a bare agent input can't
+            // walk outside Downloads via this path. The returned string is
+            // the agent-facing VM path; translate it to a host URL.
+            let agentPath = VMFilesApp.downloadsVMPath(filename: name)
+            if let hostURL = try? AgentOSPaths.hostURL(forAgentPath: agentPath) {
+                resolved = hostURL.path
+            } else {
+                // Defensive fallback: if translation fails (malformed root),
+                // fall back to the legacy managed directory so the agent's
+                // request isn't silently dropped.
+                resolved = Self.databasesDirectory.appendingPathComponent(name).path
+            }
         }
         let standardized = (resolved as NSString).standardizingPath
 
@@ -147,12 +177,15 @@ final class VMDatabaseApp: VMApp, ObservableObject {
                 }
             }
 
-            // Restrict absolute paths: must be under the managed databases
-            // directory or the user's home directory. Paths like "/tmp/secrets.db"
-            // outside the home directory are blocked unless they're under the
-            // managed databases directory.
+            // Restrict absolute paths: must be under the workspace root,
+            // the managed databases directory (legacy callers), or the
+            // user's home directory. Paths like "/tmp/secrets.db" outside
+            // these roots are blocked.
             let managedDir = Self.databasesDirectory.path
-            if !standardized.hasPrefix(managedDir) && !standardized.hasPrefix(home) {
+            let workspaceRoot = AgentOSPaths.root.standardizedFileURL.path
+            if !standardized.hasPrefix(managedDir),
+               !standardized.hasPrefix(workspaceRoot),
+               !standardized.hasPrefix(home) {
                 BiscuitsLog.vm.warning("db_open blocked: absolute path '\(standardized)' is outside home directory")
                 return Self.databasesDirectory.appendingPathComponent("_blocked_.db").path
             }
@@ -161,29 +194,37 @@ final class VMDatabaseApp: VMApp, ObservableObject {
         return standardized
     }
 
-    /// Resolve a CSV path. Tries the host filesystem first; if the file isn't
-    /// there, falls back to fetching it from the Linux VM via the bridge.
+    /// Resolve a CSV path. The path MUST resolve to somewhere under
+    /// `AgentOSPaths.root` — the agent workspace. Absolute host paths, tilde
+    /// expansion, and `..` traversal are refused because `db_import_csv`
+    /// would otherwise pull arbitrary host files (e.g. `~/.ssh/id_rsa`) into
+    /// a queryable table, bypassing the workspace containment model.
     private func resolveCSVURL(_ raw: String) async throws -> URL {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw DBError.badArgs("CSV path is empty") }
 
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
-            let expanded = (trimmed as NSString).expandingTildeInPath
-            if FileManager.default.fileExists(atPath: expanded) {
-                return URL(fileURLWithPath: expanded)
+        // Refuse tilde-home expansion up front — the resolver below cannot
+        // represent "~/anything" as an agent-workspace path.
+        if trimmed.hasPrefix("~") {
+            throw DBError.badArgs("CSV path '\(raw)' is outside the agent workspace")
+        }
+
+        // Route every path through the workspace-contained resolver. This
+        // rejects "..", symlink escapes, and absolute host paths that don't
+        // live under AgentOSPaths.root.
+        if let hostURL = try? AgentOSPaths.hostURL(forAgentPath: trimmed),
+           FileManager.default.fileExists(atPath: hostURL.path) {
+            // Re-verify containment after symlink resolution.
+            let resolved = hostURL.resolvingSymlinksInPath().standardizedFileURL
+            let rootPath = AgentOSPaths.root.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.path.hasPrefix(rootPath) else {
+                throw DBError.badArgs("CSV path '\(raw)' escapes the workspace via symlink")
             }
+            return resolved
         }
 
-        // Try the workspace exports directory on the host.
-        let hostFallback = Self.databasesDirectory
-            .deletingLastPathComponent()
-            .appendingPathComponent(trimmed)
-            .path
-        if FileManager.default.fileExists(atPath: hostFallback) {
-            return URL(fileURLWithPath: hostFallback)
-        }
-
-        // Last resort: download from the Linux VM.
+        // Last resort: download from the Linux VM — this path goes through
+        // LinuxBridge, which stages the fetched bytes into the workspace.
         return try await bridge.downloadFile(from: trimmed)
     }
 
@@ -341,6 +382,26 @@ final class VMDatabaseApp: VMApp, ObservableObject {
                 + "Use db_exec for mutations. Got: \(firstWord.isEmpty ? "(empty)" : firstWord)"
             )
         }
+        // Reject dangerous PRAGMA names anywhere in the SQL (e.g.
+        // `PRAGMA writable_schema=1`). Pragmas run on the read pool's
+        // connection today, so the attack is weak — but narrowing the
+        // allowlist also blocks a future regression where db_query moved
+        // to a reused connection. Only pure introspection pragmas are
+        // useful to `db_query`; everything else goes through db_exec.
+        let pragmaPattern = "(?i)\\bPRAGMA\\s+([A-Za-z_][A-Za-z0-9_]*)"
+        if let regex = try? NSRegularExpression(pattern: pragmaPattern) {
+            let nsSQL = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: nsSQL.length))
+            for match in matches where match.numberOfRanges >= 2 {
+                let name = nsSQL.substring(with: match.range(at: 1)).lowercased()
+                if Self.blockedPragmas.contains(name) {
+                    throw DBError.badArgs(
+                        "PRAGMA \(name) is not allowed in db_query."
+                    )
+                }
+            }
+        }
+
         // Additionally reject ATTACH/DETACH even in CTE bodies (WITH ... ATTACH is not
         // valid SQL, but defense in depth against creative injection).
         let upper = s.uppercased()
@@ -444,19 +505,131 @@ final class VMDatabaseApp: VMApp, ObservableObject {
     /// VM sandbox entirely.
     private static let blockedExecKeywords: Set<String> = ["ATTACH", "DETACH"]
 
+    /// Dangerous `PRAGMA` targets that can escalate a db_exec call beyond
+    /// the expected table-level mutation blast radius. `writable_schema=1`
+    /// in particular lets `UPDATE sqlite_master` succeed, allowing schema
+    /// rewriting or malicious trigger injection. `temp_store_directory`,
+    /// `journal_mode`, and filesystem-touching pragmas are also blocked.
+    private static let blockedPragmas: Set<String> = [
+        "writable_schema",
+        "temp_store_directory",
+        "data_store_directory",
+        "journal_mode",
+        "locking_mode",
+        "synchronous",
+        "foreign_keys",
+    ]
+
+    /// Scan the entire SQL (not just the first statement) for ATTACH/DETACH
+    /// at word boundaries. `db.execute(sql:)` in GRDB executes multiple
+    /// semicolon-separated statements sequentially, so a first-word-only
+    /// check can be bypassed via `CREATE TABLE t(x); ATTACH DATABASE ...`.
+    /// This scan is deliberately overbroad: it rejects the forbidden
+    /// keyword anywhere in the SQL, which is the safe default for a tool
+    /// the agent shouldn't need ATTACH for in the first place.
+    private static func rejectForbiddenKeywords(_ sql: String) throws {
+        // CRITICAL: strip comments before keyword scanning. SQLite treats
+        // /* ... */ and -- ... \n as whitespace, so an unsanitised scan
+        // misses payloads like `CREATE TABLE z(x);/*c*/ATTACH DATABASE ...`
+        // or `PRAGMA/**/writable_schema=1`. The two scans below run against
+        // the comment-stripped form so /**/-style splits no longer slip past.
+        let stripped = stripSQLComments(sql)
+        let upper = stripped.uppercased()
+        for forbidden in blockedExecKeywords {
+            var searchStart = upper.startIndex
+            while let range = upper.range(of: forbidden, range: searchStart..<upper.endIndex) {
+                let before = range.lowerBound > upper.startIndex
+                    ? upper[upper.index(before: range.lowerBound)]
+                    : Character(" ")
+                let after = range.upperBound < upper.endIndex
+                    ? upper[range.upperBound]
+                    : Character(" ")
+                let boundaryBefore = before.isWhitespace || before == ";" || before == "("
+                let boundaryAfter = after.isWhitespace || after == "("
+                if boundaryBefore && boundaryAfter {
+                    throw DBError.badArgs(
+                        "\(forbidden) is not allowed. ATTACH/DETACH could access files outside this database."
+                    )
+                }
+                searchStart = range.upperBound
+            }
+        }
+
+        // Reject dangerous PRAGMA writes anywhere in the SQL. PRAGMAs are
+        // per-connection session settings; `db_exec` runs on a write pool
+        // connection where `PRAGMA writable_schema=1` would let a
+        // subsequent `UPDATE sqlite_master SET sql=...` succeed.
+        let pragmaPattern = "(?i)\\bPRAGMA\\s+([A-Za-z_][A-Za-z0-9_]*)"
+        if let regex = try? NSRegularExpression(pattern: pragmaPattern) {
+            let nsSQL = stripped as NSString
+            let matches = regex.matches(in: stripped, range: NSRange(location: 0, length: nsSQL.length))
+            for match in matches where match.numberOfRanges >= 2 {
+                let name = nsSQL.substring(with: match.range(at: 1)).lowercased()
+                if blockedPragmas.contains(name) {
+                    throw DBError.badArgs(
+                        "PRAGMA \(name) is not allowed. It can escalate the tool beyond expected mutations."
+                    )
+                }
+            }
+        }
+    }
+
+    /// Strip SQL comments (`/* ... */` block, `-- ... \n` line) for keyword
+    /// scanning. SQLite parses these as whitespace, so any safety check that
+    /// runs against the raw input is bypassable via `CREATE TABLE z(x);
+    /// /*c*/ATTACH …`. This is a lexer-light pass — single/double-quoted
+    /// strings are preserved so a literal `"-- not a comment"` stays intact.
+    private static func stripSQLComments(_ sql: String) -> String {
+        var out = ""
+        out.reserveCapacity(sql.count)
+        let chars = Array(sql)
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+        while i < chars.count {
+            let c = chars[i]
+            if inSingle {
+                out.append(c)
+                if c == "'" { inSingle = false }
+                i += 1; continue
+            }
+            if inDouble {
+                out.append(c)
+                if c == "\"" { inDouble = false }
+                i += 1; continue
+            }
+            if c == "'" { inSingle = true; out.append(c); i += 1; continue }
+            if c == "\"" { inDouble = true; out.append(c); i += 1; continue }
+            // /* ... */ block comment
+            if c == "/", i + 1 < chars.count, chars[i + 1] == "*" {
+                i += 2
+                while i + 1 < chars.count, !(chars[i] == "*" && chars[i + 1] == "/") {
+                    i += 1
+                }
+                i = min(i + 2, chars.count)
+                out.append(" ")
+                continue
+            }
+            // -- line comment
+            if c == "-", i + 1 < chars.count, chars[i + 1] == "-" {
+                while i < chars.count, chars[i] != "\n" { i += 1 }
+                out.append(" ")
+                continue
+            }
+            out.append(c)
+            i += 1
+        }
+        return out
+    }
+
     /// Run a non-SELECT statement. Returns the affected-row count from the last statement.
     /// Rejects ATTACH/DETACH to prevent the agent from opening arbitrary files
-    /// on the host Mac through SQLite's database attachment mechanism.
+    /// on the host Mac through SQLite's database attachment mechanism. The
+    /// check scans the full SQL (word-boundary matches) so multi-statement
+    /// payloads cannot bypass by hiding ATTACH behind an allowed prefix.
     @discardableResult
     func runExec(_ sql: String, on handle: DatabaseHandle) throws -> Int {
-        let stripped = sql.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstWord = stripped.split(whereSeparator: { $0.isWhitespace || $0 == "(" }).first
-            .map { String($0).uppercased() } ?? ""
-        if Self.blockedExecKeywords.contains(firstWord) {
-            throw DBError.badArgs(
-                "\(firstWord) is not allowed. ATTACH/DETACH could access files outside this database."
-            )
-        }
+        try Self.rejectForbiddenKeywords(sql)
         return try handle.pool.write { db in
             try db.execute(sql: sql)
             return db.changesCount

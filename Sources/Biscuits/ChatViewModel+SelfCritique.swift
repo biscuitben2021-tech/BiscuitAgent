@@ -6,6 +6,12 @@ extension ChatViewModel {
     func runSingleTurnCritiqueLoop(originalUserText: String, conv: inout Conversation) async throws {
         let mode = settingsStore.settings.selfCritiqueMode
         guard mode != .off else { return }
+        // Per-turn cost containment: self-critique used to fire on every response
+        // (a full LLM call), one of the systems contributing to the white-screen
+        // regression. The user can flip `deferCritiqueToIdle = false` to restore
+        // the per-turn behavior; default is true so critique runs only when the
+        // user explicitly invokes it (or via the idle scheduler in the future).
+        guard !settingsStore.settings.deferCritiqueToIdle else { return }
         // Privacy gate (spec #18): incognito conversations skip the self-critique
         // loop entirely so no extra LLM calls are issued and no critique events
         // are recorded against the conversation.

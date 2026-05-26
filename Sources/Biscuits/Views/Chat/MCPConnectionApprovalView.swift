@@ -13,7 +13,7 @@ struct MCPConnectionApprovalView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var isEmailService: Bool { service.id == "email" }
-    private let accentGold = Color(red: 0.784, green: 0.608, blue: 0.235) // #C89B3C
+    private let accentGold = DesignSystem.accent
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,8 +44,20 @@ struct MCPConnectionApprovalView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .textCase(.uppercase)
-                    Text(reason)
+                    // BUG FIX (the project guardrails UI anti-pattern #5): `reason` is an
+                    // LLM-authored string with no upstream cap. Inside the
+                    // fixed-width 400pt sheet a multi-paragraph reason would
+                    // wrap to many lines and push the sheet's content past
+                    // its fixed `.frame(height:)` below. Cap at 1 KB and
+                    // limit to 6 visible lines.
+                    let reasonCap = 1_024
+                    let rendered: String = reason.count <= reasonCap
+                        ? reason
+                        : String(reason.prefix(reasonCap)) + "…"
+                    Text(rendered)
                         .font(.callout)
+                        .lineLimit(6)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -253,7 +265,7 @@ struct MCPConnectionApprovalView: View {
 
     private func loadExistingCredentials() {
         for key in service.envVarKeys {
-            if let existing = KeychainHelper.shared.loadAPIKey(for: "plugin_\(service.id)_\(key)") {
+            if let existing = CredentialStore.shared.loadAPIKey(for: "plugin_\(service.id)_\(key)") {
                 credentials[key] = existing
             }
         }

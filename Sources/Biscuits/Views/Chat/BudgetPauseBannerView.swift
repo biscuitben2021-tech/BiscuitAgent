@@ -28,7 +28,7 @@ struct BudgetPauseBannerView: View {
             HStack(spacing: 10) {
                 Image(systemName: "dollarsign.circle.fill")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Budget cap hit")
                         .font(.system(size: 12, weight: .semibold))
@@ -47,7 +47,7 @@ struct BudgetPauseBannerView: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C89B3C"))
+                .tint(DesignSystem.accent)
                 .controlSize(.small)
 
                 Button(role: .destructive, action: { loop.rejectBudgetOverride() }) {
@@ -62,11 +62,11 @@ struct BudgetPauseBannerView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(hex: "#C89B3C").opacity(0.10))
+                .fill(DesignSystem.accent.opacity(0.10))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(hex: "#C89B3C").opacity(0.40), lineWidth: 0.5)
+                .stroke(DesignSystem.accent.opacity(0.40), lineWidth: 0.5)
         )
     }
 }

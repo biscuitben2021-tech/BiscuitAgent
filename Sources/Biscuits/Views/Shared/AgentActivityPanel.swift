@@ -7,17 +7,37 @@ import Combine
 ///
 /// Clicking an event jumps the chat view to the assistant message that triggered
 /// it via `ChatViewModel.jumpToMessage(...)`.
+///
+/// When a `FastModeRunner` is provided AND it has an active run, the panel also
+/// renders `FastModeProgressView` at the top so the user can see per-agent
+/// progress for Fast Mode runs without having to switch to the chat thread.
 struct AgentActivityPanel: View {
     let eventStore: AgentEventStore
     @ObservedObject var chatVM: ChatViewModel
     @Binding var isVisible: Bool
+    /// Optional Fast Mode runner. When set and `runner.activeRun != nil`,
+    /// the panel renders `FastModeProgressView` (in non-compact mode) at
+    /// the top above the activity event list. Nil = no fast-mode progress
+    /// in this panel (test / gateway-only construction paths).
+    var fastModeRunner: FastModeRunner? = nil
 
     @State private var events: [AgentEvent] = []
     @State private var selectedEventID: String?
     @State private var nowTick: Date = Date()
+    // BUG FIX (HIGH): pause the relative-time refresh when Biscuits is in
+    // the background. The previous timer ticked every 1 s for the lifetime
+    // of the panel regardless of scene phase, contributing to anti-pattern
+    // #4-class invalidations even when no event was newly added and the
+    // window was occluded.
+    @Environment(\.scenePhase) private var scenePhase
 
-    /// Drives a 1-second relative-time refresh so "5s ago" doesn't go stale.
-    private let timeTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    /// Drives a relative-time refresh so "5s ago" doesn't go stale. Slowed
+    /// to 10 s because the visible label is already coarse-grained
+    /// (`5s ago` / `1m ago` / `2h ago`); ticking faster than the smallest
+    /// step it can change at is wasted main-actor work. The timer is only
+    /// mounted while the scene is active and at least one event exists —
+    /// an empty panel has no timestamps to refresh.
+    private let timeTimer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     private let accentGold = Color(hex: "#C89B3C")
     private let maxEvents = 200
@@ -26,13 +46,28 @@ struct AgentActivityPanel: View {
         VStack(spacing: 0) {
             header
             Divider()
+            // Fast Mode progress (workspace panel rendering, non-compact).
+            // Sits above the standard event list so an in-flight team is
+            // immediately visible. The wrapper observes the runner directly
+            // because `fastModeRunner` here is plain optional storage that
+            // SwiftUI doesn't track; the wrapper provides the @ObservedObject
+            // binding. When `runner.activeRun` is nil the wrapper renders
+            // empty body — no Divider, no padding, no layout disturbance.
+            if let runner = fastModeRunner {
+                FastModeProgressWorkspace(runner: runner)
+            }
             if events.isEmpty {
                 emptyState
             } else {
                 eventList
             }
         }
-        .frame(width: 340)
+        // BUG FIX: explicit maxHeight: .infinity so the panel fills the host
+        // container vertically when embedded (the empty-state Spacers depend on
+        // the parent having a definite height to center against). The width:
+        // overload of .frame() does not accept maxHeight, so we use the
+        // min/ideal/max variant which does.
+        .frame(minWidth: 340, idealWidth: 340, maxWidth: 340, maxHeight: .infinity)
         .background(.ultraThinMaterial)
         .overlay(
             Rectangle()
@@ -45,6 +80,10 @@ struct AgentActivityPanel: View {
             handleNewEvent(event)
         }
         .onReceive(timeTimer) { now in
+            // BUG FIX (HIGH): skip the tick when the scene is occluded or
+            // when there are no events whose displayed relative-time would
+            // change anyway. Avoids invalidating the panel tree for nothing.
+            guard scenePhase == .active, !events.isEmpty else { return }
             nowTick = now
         }
     }
@@ -92,6 +131,10 @@ struct AgentActivityPanel: View {
     // MARK: - Empty State
 
     private var emptyState: some View {
+        // BUG FIX: anti-pattern #7 — Spacers inside a VStack that isn't told to
+        // fill its parent collapse to zero height. Without
+        // `.frame(maxWidth: .infinity, maxHeight: .infinity)` the empty-state
+        // content clusters at the top of the panel instead of centering.
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: "wand.and.stars")
@@ -107,6 +150,7 @@ struct AgentActivityPanel: View {
                 .padding(.horizontal, 24)
             Spacer()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Event List

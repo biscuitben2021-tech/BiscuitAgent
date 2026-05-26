@@ -132,8 +132,12 @@ struct ProviderTestView: View {
                 id: ids[i], category: .provider, label: labels[i], status: .running, detail: "Testing..."
             )
         }
-        Task {
-            results = await healthCheck.testProviderCapabilities()
+        Task { @MainActor in
+            // BUG FIX: explicitly hop to MainActor so @State writes happen
+            // on the UI actor even if `testProviderCapabilities` returns
+            // off-main from inside a nonisolated context.
+            let outcome = await healthCheck.testProviderCapabilities()
+            results = outcome
             isRunning = false
         }
     }

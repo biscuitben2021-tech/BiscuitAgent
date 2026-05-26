@@ -99,6 +99,21 @@ final class ContextCompactor {
         let oldMessages = Array(conversation.messages.prefix(splitIndex))
         let recentMessages = Array(conversation.messages.suffix(from: splitIndex))
 
+        // 0. Sticky preamble refresh — fold any constraint lines stated in
+        //    the about-to-be-dropped turns into the conversation's preamble
+        //    BEFORE the verbatim text disappears. Defends against the
+        //    "user said `must keep MIT license` 80 turns ago, the LLM
+        //    summary forgot it, the agent later relicenses to GPL" failure
+        //    mode the preamble exists to prevent. The merge preserves the
+        //    original first-user-message and dedupes constraints, so a
+        //    constraint stated repeatedly across many compaction cycles
+        //    still only takes one slot in the rendered block.
+        let refreshedPreamble = StickyPreambleExtractor.merge(
+            into: conversation.stickyPreamble,
+            scanning: oldMessages
+        )
+        conversation.stickyPreamble = refreshedPreamble
+
         // 1. Profile extraction MUST run before we drop the verbatim turns —
         //    spec §3 step 4: "no facts are lost". Honors memoryUpdateMode so a
         //    user who explicitly turned auto-extraction off doesn't get it
@@ -277,7 +292,29 @@ final class ContextCompactor {
         return idx
     }
 
+    // (Pattern list moved to the canonical `Redactor`. This file used to
+    // ship a hand-rolled list missing every modern token format —
+    // `sk-ant-`, `ghp_`, `AKIA`, `eyJ` JWTs, etc. Now uses `Redactor.scrub`
+    // for assistant-role passes so the regex matches actual tokens, not
+    // dictionary-of-five generic words.)
+
     private func renderTranscript(_ messages: [AssistantMessage]) -> String {
+        // Build toolCallID -> tool name map and the credentials-touched flag.
+        // Same pattern as ConversationExporter.scrubSensitiveContent /
+        // ConversationSearchIndex.insertMessages (fix #159) /
+        // SelfLearningCoordinator.renderMessageTextRedacted (fix #157).
+        var toolNameByCallID: [String: String] = [:]
+        for m in messages {
+            for call in m.toolCalls ?? [] {
+                toolNameByCallID[call.id] = call.name
+            }
+        }
+        let conversationTouchedCredentials: Bool = messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                AssistantToolRouter.isCredentialsGatedTool(call.name)
+            }
+        }
+
         var lines: [String] = []
         for m in messages {
             let label: String
@@ -287,7 +324,40 @@ final class ContextCompactor {
             case .tool: label = "TOOL"
             case .system: label = "SYSTEM"
             }
-            let text = m.text.trimmedBiscuitsValue
+            var text = m.text.trimmedBiscuitsValue
+
+            // Tool-role redaction: a tool result whose call name is
+            // credentials-gated must NOT reach the LLM compactor or the
+            // memory extractor — both paths persist the bytes downstream.
+            if m.role == .tool,
+               let callID = m.toolResult?.toolCallID,
+               let toolName = toolNameByCallID[callID],
+               AssistantToolRouter.isCredentialsGatedTool(toolName) {
+                text = "[REDACTED — credentials-gated tool output]"
+            } else if !text.isEmpty {
+                // Assistant- AND user-role token scrubbing. CRITICAL FIX:
+                // the old guard only ran on assistant text AND only when
+                // the conversation already touched a credentials-gated
+                // tool. That left two leaks open:
+                //   (a) user-pasted credentials ("test this for me — sk-…")
+                //       flowed straight into the LLM summary and from
+                //       there into memories.md every future system prompt.
+                //   (b) assistant-echoed tokens BEFORE any credentials-tool
+                //       call leaked through.
+                // Apply the canonical Redactor universally on assistant +
+                // user text, and use the wholesale replacement only when a
+                // credentials-gated tool actually fired (to avoid the
+                // summary explaining the user's own scrubbed paste).
+                if m.role == .assistant || m.role == .user {
+                    let scrubbed = Redactor.scrub(text)
+                    if scrubbed != text {
+                        text = conversationTouchedCredentials
+                            ? "[REDACTED — assistant text echoed after credentials-gated tool call]"
+                            : scrubbed
+                    }
+                }
+            }
+
             if !text.isEmpty {
                 lines.append("\(label): \(text)")
             }

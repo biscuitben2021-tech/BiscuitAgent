@@ -1,0 +1,24 @@
+{
+  "name": "screenshot-capture-mcp",
+  "version": "1.0.0",
+  "description": "Cross-platform screen capture: full-screen/region/window/interactive, annotate, diff, OCR, crop, redact. macOS screencapture / Linux scrot|gnome-screenshot / Windows PowerShell fallback.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "screenshot-capture-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "sharp": "^0.33.0",
+    "pngjs": "^7.0.0",
+    "pixelmatch": "^6.0.0",
+    "tesseract.js": "^5.1.0"
+  },
+  "license": "MIT"
+}

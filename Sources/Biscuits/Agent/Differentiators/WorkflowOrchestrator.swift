@@ -50,6 +50,17 @@ final class WorkflowOrchestrator {
     func execute(_ workflow: WorkflowDefinition) async -> WorkflowExecution {
         let steps = workflow.steps
         var execution = WorkflowExecution(workflowID: workflow.id)
+        // BUG FIX: a corrupted `stepsJSON` decodes to `[]`, and zero ready
+        // steps caused the loop to break immediately and the final-status
+        // branch to report `.completed` (because completedSteps == totalSteps
+        // == 0). Treat an empty workflow as a failure so callers can surface
+        // the problem instead of silently "succeeding" without doing anything.
+        if steps.isEmpty {
+            execution.status = .failed
+            execution.completedAt = Date()
+            logWorkflowExecution(workflow: workflow, execution: execution)
+            return execution
+        }
         var completed: Set<String> = []
         var stepOutputs: [String: String] = [:]  // stepID -> output (for transforms)
 
@@ -60,12 +71,15 @@ final class WorkflowOrchestrator {
             // Group by parallel group
             let batch = parallelBatch(ready)
 
-            // Execute batch
+            // Execute batch — snapshot stepOutputs into a local `let` so
+            // parallel child tasks read a consistent copy and don't race with
+            // the consumer loop's writes to the mutable `stepOutputs`.
+            let outputsSnapshot = stepOutputs
             await withTaskGroup(of: (String, WorkflowStepResult).self) { group in
                 for step in batch {
                     let stepID = step.id
                     group.addTask { [self] in
-                        let result = await self.executeStep(step, stepOutputs: stepOutputs)
+                        let result = await self.executeStep(step, stepOutputs: outputsSnapshot)
                         return (stepID, result)
                     }
                 }
@@ -161,11 +175,18 @@ final class WorkflowOrchestrator {
     }
 
     private func parallelBatch(_ ready: [WorkflowStep]) -> [WorkflowStep] {
-        guard let first = ready.first else { return [] }
-        if let group = first.parallelGroup {
+        // BUG FIX: prior logic only batched steps when the FIRST ready step
+        // declared a `parallelGroup`. If a non-grouped step happened to sort
+        // ahead of grouped peers, the parallel steps ran one at a time. Now
+        // we prefer the first ready step that declares a group, then collect
+        // all ready peers from the same group. Steps without a group still
+        // run one at a time (preserving the original single-step default).
+        guard !ready.isEmpty else { return [] }
+        if let firstGrouped = ready.first(where: { $0.parallelGroup != nil }),
+           let group = firstGrouped.parallelGroup {
             return ready.filter { $0.parallelGroup == group }
         }
-        return [first]
+        return [ready[0]]
     }
 
     // MARK: - Data Transformation
@@ -184,13 +205,13 @@ final class WorkflowOrchestrator {
             let ref = nsValue.substring(with: refRange)
 
             // Check for pipe-delimited format directive: "stepID.field|directive"
-            let pipeParts = ref.split(separator: "|", maxSplits: 1).map(String.init)
-            let fieldRef = pipeParts[0]
+            let pipeParts = ref.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard let fieldRef = pipeParts.first, !fieldRef.isEmpty else { continue }
             let directive = pipeParts.count > 1 ? pipeParts[1] : nil
 
             // Parse "stepID.field" or just "stepID"
-            let parts = fieldRef.split(separator: ".", maxSplits: 1).map(String.init)
-            let stepID = parts[0]
+            let parts = fieldRef.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard let stepID = parts.first, !stepID.isEmpty else { continue }
 
             if let output = stepOutputs[stepID] {
                 var replacement: String
@@ -225,10 +246,14 @@ final class WorkflowOrchestrator {
         case "trim":
             return value.trimmingCharacters(in: .whitespacesAndNewlines)
         case "jsonencode":
-            // Escape for JSON string embedding
+            // Escape for JSON string embedding (RFC 8259 §7)
             return value.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
                 .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\t", with: "\\t")
+                .replacingOccurrences(of: "\u{08}", with: "\\b")
+                .replacingOccurrences(of: "\u{0C}", with: "\\f")
         default:
             return value
         }
@@ -246,7 +271,8 @@ final class WorkflowOrchestrator {
         for segment in segments {
             // Check for array index: "items[0]"
             if let bracketStart = segment.firstIndex(of: "["),
-               let bracketEnd = segment.firstIndex(of: "]") {
+               let bracketEnd = segment.firstIndex(of: "]"),
+               bracketEnd > bracketStart {
                 let key = String(segment[segment.startIndex..<bracketStart])
                 let indexStr = String(segment[segment.index(after: bracketStart)..<bracketEnd])
                 guard let index = Int(indexStr) else { return nil }
@@ -305,8 +331,28 @@ final class WorkflowOrchestrator {
             if let lhs = Double(fieldValue), let rhs = Double(condition.value ?? "") { return lhs < rhs }
             return false
         case "matches":
-            guard let pattern = condition.value else { return false }
-            return fieldValue.range(of: pattern, options: .regularExpression) != nil
+            // BUG FIX (HIGH-9): both `pattern` and `fieldValue` are
+            // LLM-supplied. A pathological pattern like `(a+)+b` against a
+            // long string of 'a's causes catastrophic backtracking in
+            // NSRegularExpression / ICU, hanging the orchestrator. There is
+            // no timeout API for `String.range(of:options:.regularExpression)`.
+            // Defenses:
+            //   1. Cap the pattern length (256 chars is plenty for any
+            //      reasonable regex; longer patterns are almost always
+            //      attacks or LLM hallucinations).
+            //   2. Reject the obvious nested-quantifier ReDoS shapes that
+            //      cover the bulk of real-world attacks.
+            //   3. Cap the target string at 10 KB so even a non-rejected
+            //      pattern can't run unbounded.
+            guard let pattern = condition.value, pattern.count <= 256 else { return false }
+            if pattern.contains("(.+)+") || pattern.contains("(.*)+")
+                || pattern.contains("(.+)*") || pattern.contains("(.*)*") {
+                return false
+            }
+            let capped = fieldValue.count <= 10_000
+                ? fieldValue
+                : String(fieldValue.prefix(10_000))
+            return capped.range(of: pattern, options: .regularExpression) != nil
         default:
             return false
         }

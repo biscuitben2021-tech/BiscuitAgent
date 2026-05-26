@@ -21,6 +21,17 @@ import Foundation
 // `await`. Conversation IDs are short-lived (max a few thousand entries even
 // for power users), so the cost of the locked dictionary is negligible.
 
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - Both mutable fields (`modes: [UUID: ConversationPrivacy]` and
+//    `activeID: UUID?`) are read and written only inside methods that
+//    enter `lock` first.
+//  - Every accessor — `register`, `unregister`, `setActive`, `isPrivate`,
+//    `isIncognito`, `current` — uses `lock.lock(); defer { lock.unlock() }`.
+// All mutation is gated through the private `lock: NSLock`.
+// Callers ranging from MainActor SwiftUI to background tool executors
+// query this synchronously, so the NSLock posture is preferred over an
+// actor that would force `await` at every read site.
 final class PrivacyRegistry: @unchecked Sendable {
     static let shared = PrivacyRegistry()
 

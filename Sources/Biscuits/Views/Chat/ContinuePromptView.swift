@@ -22,13 +22,26 @@ struct ContinuePromptView: View {
                 Spacer()
             }
 
-            Text(reason)
+            // BUG FIX (the project guardrails UI anti-pattern #5): `reason` and
+            // `suggestedImprovement` originate from an LLM-authored
+            // self-critique response — they're usually short, but nothing
+            // structurally caps them. Inside a banner with `fixedSize(vertical:)`,
+            // a multi-KB string would force TextKit to measure the whole
+            // body and stall layout. Cap at 2 KB per field.
+            let promptTextCap = 2_048
+            let cappedReason: String = reason.count <= promptTextCap
+                ? reason
+                : String(reason.prefix(promptTextCap)) + "…"
+            Text(cappedReason)
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if !suggestedImprovement.isEmpty {
-                Text("Next step: \(suggestedImprovement)")
+                let cappedImprovement: String = suggestedImprovement.count <= promptTextCap
+                    ? suggestedImprovement
+                    : String(suggestedImprovement.prefix(promptTextCap)) + "…"
+                Text("Next step: \(cappedImprovement)")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .italic()

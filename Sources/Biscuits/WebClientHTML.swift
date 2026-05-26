@@ -472,7 +472,8 @@ enum WebClientHTML {
         return '<div class="code-block"><div class="code-header"><span class="code-lang">'+esc(langLabel)+'</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div><pre><code>'+highlighted+'</code></pre></div>';
       });
       // Inline code (must not be inside a code block already)
-      html=html.replace(/`([^`]+)`/g,'<code>$1</code>');
+      // BUG FIX (CRITICAL): HTML-escape inline code content to prevent XSS.
+      html=html.replace(/`([^`]+)`/g,(m,c)=>'<code>'+esc(c)+'</code>');
       // Tables
       html=html.replace(/(\\|.+\\|\\n)(\\|[-| :]+\\|\\n)((?:\\|.+\\|\\n?)*)/g,(m,headerRow,sepRow,bodyRows)=>{
         const headers=headerRow.trim().split('|').filter(c=>c.trim());
@@ -495,7 +496,10 @@ enum WebClientHTML {
       // Strikethrough
       html=html.replace(/~~(.+?)~~/g,'<s>$1</s>');
       // Links
-      html=html.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
+      // BUG FIX (CRITICAL): validate href protocol (http/https/mailto only)
+      // and escape link text to prevent stored XSS via javascript: URLs
+      // and HTML injection in link text.
+      html=html.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g,(m,text,url)=>{const u=url.trim().toLowerCase();if(u.startsWith('http://')||u.startsWith('https://')||u.startsWith('mailto:'))return '<a href="'+esc(url)+'" target="_blank" rel="noopener">'+esc(text)+'</a>';return esc(text);});
       // Horizontal rules
       html=html.replace(/^---$/gm,'<hr>');
       // Unordered lists

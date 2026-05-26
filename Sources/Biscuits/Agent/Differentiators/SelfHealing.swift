@@ -57,7 +57,18 @@ struct HealingPattern: Codable, FetchableRecord, PersistableRecord {
 
 // MARK: - Self-Healing Executor
 
-final class SelfHealingExecutor {
+// MARK: - Concurrency
+// `SelfHealingExecutor` holds two mutable cross-thread fields (`skillEvolver`
+// and `activeSkillIDs`). It is not actor-isolated because callers from many
+// concurrency domains (the workflow orchestrator's TaskGroup, the trigger
+// engine actor, AssistantService on @MainActor) all dispatch through
+// `executeWithHealing(_:using:)`. Both mutable fields are guarded by
+// `stateLock` (NSLock) — every accessor must enter the lock. The lock is
+// only held for the duration of the get/set; no work runs under the lock.
+// The `let`-bound dependencies (database, eventStore, intelligentRouter)
+// are immutable after init and rely on their own internal synchronization
+// (GRDB DatabasePool, internally-sync PassthroughSubject, @MainActor router).
+final class SelfHealingExecutor: @unchecked Sendable {
     private let database: AgentDatabase?
     private let eventStore: AgentEventStore?
     private let intelligentRouter: IntelligentToolRouter?
@@ -67,17 +78,29 @@ final class SelfHealingExecutor {
     private let maxStrategyChanges = 2
     private let totalBudgetSeconds: TimeInterval = 60
 
+    // Guards `_skillEvolver` and `_activeSkillIDs`.
+    private let stateLock = NSLock()
+
+    private var _skillEvolver: SkillEvolver?
+    private var _activeSkillIDs: [UUID] = []
+
     /// Optional SkillEvolver reference. When set, the executor triggers skill
     /// evolution (FIX mode) when recovery fails and a skill was involved.
-    /// Wired by SelfLearningCoordinator during setup. Marked nonisolated(unsafe)
-    /// because SelfHealingExecutor is not actor-isolated but SkillEvolver is
-    /// @MainActor. The reference is only read from the healing loop's async Task
-    /// which hops to @MainActor before calling any methods.
-    nonisolated(unsafe) var skillEvolver: SkillEvolver?
+    /// Wired by SelfLearningCoordinator during setup. The reference is read
+    /// and written from multiple concurrency domains, so accesses go through
+    /// `stateLock`.
+    var skillEvolver: SkillEvolver? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _skillEvolver }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _skillEvolver = newValue }
+    }
 
     /// IDs of skills that were consulted during the current task. Set by
     /// AssistantService when skills are retrieved for the current turn.
-    var activeSkillIDs: [UUID] = []
+    /// Reads and writes are serialized through `stateLock`.
+    var activeSkillIDs: [UUID] {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _activeSkillIDs }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _activeSkillIDs = newValue }
+    }
 
     init(database: AgentDatabase? = nil, eventStore: AgentEventStore? = nil, intelligentRouter: IntelligentToolRouter? = nil) {
         self.database = database
@@ -92,6 +115,9 @@ final class SelfHealingExecutor {
         var strategyChanges = 0
         var currentStrategy: HealingStrategy = .retry
         var currentCall = call
+        // Track already-tried alternative tool names so `.reroute` doesn't
+        // retry the same failing alternative repeatedly.
+        var triedToolNames: Set<String> = [call.name]
 
         // First attempt
         var result = await router.execute(currentCall)
@@ -133,12 +159,14 @@ final class SelfHealingExecutor {
                 result = await router.execute(currentCall)
 
             case .reroute:
-                // Try to find an alternative tool via the intelligent router
-                if let alternative = findAlternativeTool(for: call, excluding: call.name) {
+                // Try to find an alternative tool via the intelligent router,
+                // excluding all previously-tried tools.
+                if let alternative = findAlternativeTool(for: call, excluding: triedToolNames) {
+                    triedToolNames.insert(alternative.name)
                     currentCall = alternative
                     result = await router.execute(currentCall)
                 } else {
-                    // No alternative found, retry original
+                    // No untried alternative found, retry original
                     result = await router.execute(call)
                 }
             }
@@ -160,6 +188,10 @@ final class SelfHealingExecutor {
             } else if currentStrategy == .transform {
                 currentStrategy = .reroute
                 strategyChanges += 1
+            } else if currentStrategy == .reroute {
+                // Cycle back to .retry so reroute doesn't lock in forever
+                currentStrategy = .retry
+                strategyChanges += 1
             }
         }
 
@@ -171,7 +203,15 @@ final class SelfHealingExecutor {
 
         // SLL integration: if a skill was involved and healing exhausted, trigger
         // SkillEvolver.fix() so the skill can be patched for future use.
-        if let evolver = skillEvolver, let failedSkillID = activeSkillIDs.first {
+        // BUG FIX: take an atomic snapshot of both fields under the lock to
+        // avoid an interleaved write changing one but not the other between
+        // reads. (Two separate lock-guarded reads would expose a TOCTOU.)
+        let (evolverSnapshot, failedSkillSnapshot): (SkillEvolver?, UUID?) = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return (_skillEvolver, _activeSkillIDs.first)
+        }()
+        if let evolver = evolverSnapshot, let failedSkillID = failedSkillSnapshot {
             Task { @MainActor in
                 let trace = [ToolCallRecord(
                     toolName: call.name,
@@ -227,18 +267,32 @@ final class SelfHealingExecutor {
         var newArgs = call.arguments
         let lower = errorMessage.lowercased()
 
-        // Check for known fix from DB first
+        // BUG FIX (HIGH-8): The fix string is now structural-only
+        // ("changed:key" / "added:key") — no values are persisted, so there
+        // is no cross-conversation value to re-inject. The stored fix
+        // serves as a hint that a particular argument key was implicated in
+        // the prior healing, but the actual transform for THIS call is
+        // re-derived below from THIS call's `errorMessage` and arguments.
+        // Legacy "key=value" entries (from before this fix) are silently
+        // ignored — they may still exist on disk but are not applied.
         if let knownFix = lookupKnownFix(errorCode: HealingErrorClass.wrongFormat.rawValue, toolName: call.name),
            let fix = knownFix.fix, !fix.isEmpty {
-            // Apply stored fix hint (format: "key=value" or "key:transform")
-            let parts = fix.split(separator: "=", maxSplits: 1).map(String.init)
-            if parts.count == 2 {
-                newArgs[parts[0]] = .string(parts[1])
-            }
+            // Hint-only: log which key the prior healing changed, but DO NOT
+            // re-inject any value (would leak cross-conversation data).
+            BiscuitsLog.assistant.debug("SelfHealing: prior fix hint for \(call.name): \(fix, privacy: .public)")
         }
 
         // Date format fixes
-        if lower.contains("date") && lower.contains("format") || lower.contains("invalid date") {
+        // BUG FIX: previous operator precedence parsed as
+        // `(lower.contains("date") && lower.contains("format")) || lower.contains("invalid date")`
+        // which is what we want, but the lack of parens made intent ambiguous —
+        // keep behaviour, just bracket explicitly.
+        if (lower.contains("date") && lower.contains("format")) || lower.contains("invalid date") {
+            // BUG FIX: year-less input formats ("MMMM d", "MMM d") parse with
+            // the default year (typically 1, mapped to 2000) producing
+            // "2000-04-10" for "April 10" — guaranteed to fail any future-
+            // dated booking. Inject the current year before reformatting.
+            let currentYear = Calendar.current.component(.year, from: Date())
             for (key, value) in newArgs {
                 if let str = value.stringValue, (key.contains("date") || key.contains("time")) {
                     // Try common date reformatting: "April 10" -> "2026-04-10", strip time zones, etc.
@@ -248,11 +302,20 @@ final class SelfHealingExecutor {
                         let formatter = DateFormatter()
                         formatter.dateFormat = "yyyy-MM-dd"
                         formatter.locale = Locale(identifier: "en_US_POSIX")
+                        let yearLessFormats: Set<String> = ["MMMM d", "MMM d"]
                         for inputFormat in ["MMMM d", "MMM d", "MM/dd/yyyy", "M/d/yyyy", "dd/MM/yyyy"] {
                             let parser = DateFormatter()
                             parser.dateFormat = inputFormat
                             parser.locale = Locale(identifier: "en_US_POSIX")
-                            if let date = parser.date(from: trimmed) {
+                            if var date = parser.date(from: trimmed) {
+                                if yearLessFormats.contains(inputFormat) {
+                                    // Replace the default year with the current year.
+                                    var comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+                                    comps.year = currentYear
+                                    if let adjusted = Calendar.current.date(from: comps) {
+                                        date = adjusted
+                                    }
+                                }
                                 newArgs[key] = .string(formatter.string(from: date))
                                 break
                             }
@@ -273,12 +336,24 @@ final class SelfHealingExecutor {
 
         // Missing required field
         if lower.contains("required") || lower.contains("missing") {
-            // Parse out field name if possible (e.g., "missing field: 'name'")
-            if let range = lower.range(of: "(?:missing|required)\\s+(?:field|parameter)?:?\\s*'?([a-z_]+)'?",
-                                        options: .regularExpression) {
-                let fieldName = String(lower[range]).components(separatedBy: CharacterSet.alphanumerics.inverted).last ?? ""
-                if !fieldName.isEmpty && newArgs[fieldName] == nil {
-                    newArgs[fieldName] = .string("")  // Add empty value to pass validation
+            // BUG FIX: previous code used Swift's String.range(of:options:)
+            // which returns only the full match range and discards capture
+            // groups, then split that string by non-alphanumerics and took
+            // `.last` — which often returns "" (the trailing empty component
+            // from a closing quote). Use NSRegularExpression so we can read
+            // capture group 1 directly. Parse out field name from messages
+            // like "missing field: 'name'" or "required parameter foo".
+            if let regex = try? NSRegularExpression(pattern: "(?:missing|required)\\s+(?:field|parameter)?:?\\s*'?([a-z_][a-z0-9_]*)'?", options: []) {
+                let nsLower = lower as NSString
+                if let match = regex.firstMatch(in: lower, range: NSRange(location: 0, length: nsLower.length)),
+                   match.numberOfRanges >= 2 {
+                    let captureRange = match.range(at: 1)
+                    if captureRange.location != NSNotFound {
+                        let fieldName = nsLower.substring(with: captureRange)
+                        if !fieldName.isEmpty && newArgs[fieldName] == nil {
+                            newArgs[fieldName] = .string("")  // Add empty value to pass validation
+                        }
+                    }
                 }
             }
         }
@@ -287,13 +362,27 @@ final class SelfHealingExecutor {
     }
 
     /// Describe what changed between original and transformed call for learning.
+    ///
+    /// BUG FIX (HIGH-8): the previous implementation persisted the new VALUE
+    /// (e.g. `"apiKey=sk-1234"`) into the `healing_patterns.fix` SQLite
+    /// column. That string is then re-injected verbatim into a future failing
+    /// call's arguments by `transformParameters` — keyed only by
+    /// `(errorCode, toolName)`, NOT by conversation or user. A failed
+    /// `email_send` in one conversation could heal a failed `email_send` in
+    /// a different conversation by leaking the first conversation's email
+    /// body / subject / recipient. Record only the structural transform
+    /// (the key that was added or changed, plus a "trimmed"/"added"
+    /// descriptor), never the literal value. The cross-conversation lookup
+    /// path now carries no payload.
     private func describeTransform(original: ToolCall, transformed: ToolCall) -> String? {
         var changes: [String] = []
         for (key, newValue) in transformed.arguments {
-            if let oldValue = original.arguments[key], oldValue != newValue {
-                changes.append("\(key)=\(newValue.stringValue ?? "")")
-            } else if original.arguments[key] == nil {
-                changes.append("+\(key)=\(newValue.stringValue ?? "")")
+            if let oldValue = original.arguments[key] {
+                if oldValue != newValue {
+                    changes.append("changed:\(key)")
+                }
+            } else {
+                changes.append("added:\(key)")
             }
         }
         return changes.isEmpty ? nil : changes.joined(separator: "; ")
@@ -301,8 +390,9 @@ final class SelfHealingExecutor {
 
     // MARK: - Reroute Strategy
 
-    /// Find an alternative tool that can handle the same intent.
-    private func findAlternativeTool(for call: ToolCall, excluding toolName: String) -> ToolCall? {
+    /// Find an alternative tool that can handle the same intent, excluding
+    /// all tool names that have already been tried.
+    private func findAlternativeTool(for call: ToolCall, excluding triedNames: Set<String>) -> ToolCall? {
         guard let router = intelligentRouter else { return nil }
 
         // Build a description of what the tool was trying to do
@@ -311,12 +401,16 @@ final class SelfHealingExecutor {
 
         // Query the intelligent router for alternative tools
         let candidates = router.route(message: description)
-        guard let alternative = candidates.first(where: { $0.toolName != toolName && $0.score > 0.2 }) else {
+        guard let alternative = candidates.first(where: { !triedNames.contains($0.toolName) && $0.score > 0.2 }) else {
             return nil
         }
 
-        // Create a new tool call with the alternative tool name but same arguments
-        return ToolCall(name: alternative.toolName, arguments: call.arguments)
+        // Create a new tool call with the alternative tool name but same arguments.
+        // Preserving `call.id` is critical: the ID is what OpenAI uses to match
+        // tool results back to the originating tool_call in the assistant message.
+        // A fresh UUID here would cause OpenAI's Chat Completions API to reject
+        // the next turn with "tool_call_id X not found in 'tool_calls' of previous message".
+        return ToolCall(id: call.id, name: alternative.toolName, arguments: call.arguments)
     }
 
     // MARK: - Auth Refresh

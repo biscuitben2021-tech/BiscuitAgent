@@ -363,7 +363,9 @@ struct BudgetDashboardView: View {
                     .padding(.vertical, 8)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    // BUG FIX: ID by conversationID, not enumeration offset, so
+                    // SwiftUI preserves identity when rows reorder by cost.
+                    ForEach(rows, id: \.conversationID) { row in
                         HStack {
                             Text(conversationTitle(for: row.conversationID))
                                 .font(.system(size: 12))
@@ -423,7 +425,13 @@ struct BudgetDashboardView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(pricingURLText.trimmingCharacters(in: .whitespaces).isEmpty || isRefreshingPricing)
+                // BUG FIX (SSRF): require an https URL before allowing the
+                // fetch. file://, ftp://, ws://, and bare http:// are all
+                // refused at the UI gate so the user can't trigger an
+                // exfiltration path against internal HTTP services that
+                // SSRFGuardedFetcher would still need to reject at the
+                // network layer.
+                .disabled(!isPricingURLValid || isRefreshingPricing)
             }
             if let msg = lastRefreshMessage {
                 Text(msg)
@@ -433,18 +441,65 @@ struct BudgetDashboardView: View {
         }
     }
 
+    /// Only enable Refresh when the URL is syntactically valid AND uses
+    /// the https scheme. Mirrors the disabled-state validation in the
+    /// pricing footer so the user cannot tap into the SSRF-guarded fetch
+    /// with an unsupported scheme.
+    private var isPricingURLValid: Bool {
+        let trimmed = pricingURLText.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return false }
+        return url.scheme?.lowercased() == "https"
+    }
+
     private func refreshPricing() {
-        guard let url = URL(string: pricingURLText.trimmingCharacters(in: .whitespaces)) else {
+        let trimmed = pricingURLText.trimmingCharacters(in: .whitespaces)
+        guard let url = URL(string: trimmed) else {
             lastRefreshMessage = "Invalid URL"
+            return
+        }
+        // BUG FIX (SSRF): refuse non-https schemes outright. The "Refresh"
+        // button is already gated on `isPricingURLValid`, but defend in
+        // depth in case the binding state lags the URL text.
+        guard url.scheme?.lowercased() == "https" else {
+            lastRefreshMessage = "URL must use https://"
             return
         }
         isRefreshingPricing = true
         lastRefreshMessage = nil
         Task {
-            await costGovernor.refreshPricingFromRemote(url: url)
+            // BUG FIX (SSRF): route the fetch through SSRFGuardedFetcher
+            // instead of URLSession.shared.data(from:). The previous path
+            // landed on whatever IP the OS resolver returned (loopback,
+            // 169.254.169.254 cloud-metadata, RFC 1918, octal-encoded
+            // private IPs) with no validation — a user pasting a malicious
+            // URL is exactly the DNS-rebinding shape this fetcher exists
+            // to defend against. The 1 MB cap is generous for a pricing
+            // manifest (real ones are <10 KB) and bounds memory if a
+            // hostile server replies with garbage.
+            var request = URLRequest(url: url)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let resultMessage: String
+            do {
+                let (data, response) = try await SSRFGuardedFetcher.fetch(
+                    request: request,
+                    maxBytes: 1 * 1_048_576,
+                    timeout: 15
+                )
+                if (200..<300).contains(response.statusCode) {
+                    let table = try BiscuitsStorage.makeDecoder().decode(PricingTable.self, from: data)
+                    await MainActor.run { costGovernor.updatePricing(table) }
+                    resultMessage = "Pricing reloaded — \(table.models.count) models."
+                } else {
+                    resultMessage = "Server returned HTTP \(response.statusCode)."
+                }
+            } catch let e as SSRFGuardedFetcher.FetchError {
+                resultMessage = "Fetch refused: \(e.localizedDescription)"
+            } catch {
+                resultMessage = "Refresh failed: \(error.localizedDescription)"
+            }
             await MainActor.run {
                 isRefreshingPricing = false
-                lastRefreshMessage = "Pricing reloaded — \(costGovernor.pricing.models.count) models."
+                lastRefreshMessage = resultMessage
             }
         }
     }

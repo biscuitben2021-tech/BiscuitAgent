@@ -264,6 +264,14 @@ struct InlineDiffView: View {
         }
     }
 
+    // BUG FIX (the project guardrails UI anti-pattern #5): per-hunk line cap. A pathological
+    // hunk with tens of thousands of lines would mount that many `Text` views
+    // eagerly in the parent `VStack` and stall the layout pipeline. 2000 lines
+    // is well above any realistic code review hunk; anything beyond gets a
+    // "truncated" marker. The accept/reject decision still applies to the
+    // whole hunk.
+    private static let maxLinesPerHunk = 2000
+
     @ViewBuilder
     private func hunkView(_ hunk: DiffHunk) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -281,9 +289,28 @@ struct InlineDiffView: View {
             .padding(.vertical, 4)
             .background(Color.blue.opacity(0.08))
 
-            // Diff lines
-            ForEach(hunk.lines) { line in
-                diffLineView(line)
+            // BUG FIX (the project guardrails UI anti-pattern #5 + general perf): the diff
+            // line ForEach was inside a plain VStack which eagerly mounts and
+            // measures every row even though `maxLinesPerHunk` caps at 2000.
+            // 2000 monospaced Text views per hunk × many hunks blows out
+            // layout. Switch to LazyVStack so only the visible rows are laid
+            // out. The cap stays as belt-and-suspenders.
+            let cappedLines = hunk.lines.count <= Self.maxLinesPerHunk
+                ? hunk.lines
+                : Array(hunk.lines.prefix(Self.maxLinesPerHunk))
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(cappedLines) { line in
+                    diffLineView(line)
+                }
+            }
+            if hunk.lines.count > Self.maxLinesPerHunk {
+                Text("[Hunk truncated — showing \(Self.maxLinesPerHunk) of \(hunk.lines.count) lines]")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08))
             }
         }
         .cornerRadius(6)

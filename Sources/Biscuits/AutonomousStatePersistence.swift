@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Autonomous Loop Snapshot
 // Crash-safe persistence for `AutonomousAgentLoop`. The loop writes a snapshot
@@ -131,7 +134,15 @@ final class AutonomousStatePersistence {
     func save(_ snapshot: AutonomousLoopSnapshot) {
         do {
             let data = try encoder.encode(snapshot)
+            // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112): narrow
+            // snapshot birth mode to 0600. Snapshots carry the full user task
+            // prompt and intermediate tool outputs — the brief 0644 window
+            // between atomic rename and any later setAttributes was readable
+            // by any local process.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: fileURL, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         } catch {
             BiscuitsLog.storage.error("AutonomousStatePersistence.save failed: \(error.localizedDescription)")
         }
@@ -166,7 +177,12 @@ final class AutonomousStatePersistence {
     func savePlan(_ plan: ExecutionPlan) {
         do {
             let data = try encoder.encode(plan)
+            // Same TOCTOU guard as save() above. Plans contain the full
+            // step-by-step LLM-authored breakdown of the user's task.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: planURL, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: planURL.path)
         } catch {
             BiscuitsLog.storage.error("AutonomousStatePersistence.savePlan failed: \(error.localizedDescription)")
         }

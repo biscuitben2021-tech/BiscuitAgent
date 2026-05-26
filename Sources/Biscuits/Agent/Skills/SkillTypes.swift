@@ -109,6 +109,34 @@ struct SkillManifest: Identifiable, Codable, Equatable {
 
     var keywordSet: Set<String> { Set(keywords) }
 
+    // MARK: - Backward-compatible decoding
+    // Older manifests on disk may lack the lineageType and childSkillIDs keys
+    // added with the SLL feature. Without a custom decoder, Codable synthesis
+    // emits keyNotFound and SkillStore's `try?` silently drops the manifest,
+    // causing silent skill loss after upgrade.
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, version, triggerDescription, keywords
+        case createdAt, updatedAt, benchmarkScore, category
+        case parentSkillID, lineageType, childSkillIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        description = try c.decode(String.self, forKey: .description)
+        version = try c.decode(String.self, forKey: .version)
+        triggerDescription = try c.decode(String.self, forKey: .triggerDescription)
+        keywords = try c.decode([String].self, forKey: .keywords)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        benchmarkScore = try c.decodeIfPresent(Double.self, forKey: .benchmarkScore)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        parentSkillID = try c.decodeIfPresent(UUID.self, forKey: .parentSkillID)
+        lineageType = try c.decodeIfPresent(SkillLineage.self, forKey: .lineageType) ?? .manual
+        childSkillIDs = try c.decodeIfPresent([UUID].self, forKey: .childSkillIDs) ?? []
+    }
+
     mutating func bumpMinor() {
         let parts = version.split(separator: ".").compactMap { Int($0) }
         guard parts.count == 3 else { return }

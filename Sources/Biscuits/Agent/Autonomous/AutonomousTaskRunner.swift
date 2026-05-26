@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Autonomous Task Runner
 //
@@ -24,7 +27,12 @@ import Combine
 
 /// A phase in the autonomous task execution pipeline.
 struct TaskPhase: Identifiable, Equatable {
-    let id: UUID
+    // BUG FIX: `id` was `let`, which prevented `restoreFromSnapshot` from
+    // preserving the persisted identity across a crash. Making it `var`
+    // lets the restore path carry the snapshot's UUID forward; init still
+    // assigns a fresh UUID by default so the call sites that allocate new
+    // phases remain unchanged.
+    var id: UUID
     let index: Int
     var name: String
     var description: String
@@ -208,6 +216,9 @@ final class AutonomousTaskRunner: ObservableObject {
     private var originalPrompt: String = ""
     private var overallGoal: String = ""
     private var activeConversationID: UUID?
+    /// One-way pause signal that survives state overwrites inside
+    /// `executePhase`. Cleared only by `resume()` or `cancel()`.
+    private var pauseRequested: Bool = false
 
     // MARK: - Init
 
@@ -303,9 +314,12 @@ final class AutonomousTaskRunner: ObservableObject {
 
     // MARK: - Controls
 
-    /// Pause execution after the current phase action completes.
+    /// Pause execution after the current phase action completes. Sets a
+    /// separate `pauseRequested` flag so that state overwrites inside
+    /// `executePhase` cannot silently un-pause the runner.
     func pause() {
         guard !isTerminalState else { return }
+        pauseRequested = true
         state = .paused
         logProgress(category: .info, message: "Paused by user")
     }
@@ -313,6 +327,7 @@ final class AutonomousTaskRunner: ObservableObject {
     /// Resume from paused state.
     func resume() {
         guard state == .paused else { return }
+        pauseRequested = false
         state = .advancing  // Prevent double-resume race
         logProgress(category: .info, message: "Resumed by user")
 
@@ -327,6 +342,7 @@ final class AutonomousTaskRunner: ObservableObject {
 
     /// Cancel the entire run.
     func cancel() {
+        pauseRequested = false
         runTask?.cancel()
         runTask = nil
 
@@ -369,23 +385,34 @@ final class AutonomousTaskRunner: ObservableObject {
     private func executeRemainingPhases() async {
         for i in currentPhaseIndex..<phases.count {
             guard !Task.isCancelled else { break }
-            guard state != .paused else { break }
+            guard !pauseRequested else { break }
 
             currentPhaseIndex = i
-            let costBefore = costGovernor?.costThisConversation ?? 0
             let success = await executePhase(index: i)
 
-            // Bug #2 fix: accumulate cost from CostGovernor after each phase
-            let costAfter = costGovernor?.costThisConversation ?? 0
-            totalCostUSD += max(0, costAfter - costBefore)
+            // Accumulate cost for this phase's conversation. Each phase
+            // creates a fresh conversation (stored in activeConversationID),
+            // so query the governor for THAT conversation's total rather
+            // than relying on `costThisConversation` which tracks whichever
+            // conversation last posted a ledger entry.
+            if let phaseConvID = activeConversationID,
+               let phaseCost = costGovernor?.costForConversation(phaseConvID) {
+                totalCostUSD += max(0, phaseCost)
+            }
 
             // Bug #15 fix: persist snapshot after each phase for crash recovery
             snapshotState()
 
             if !success && phases[i].status == .failed {
-                // Check if we should continue despite the failure
+                // BUG FIX: phases[i] is already terminal (.failed) here, so the
+                // filter excludes it and `remainingCount` is the count of
+                // non-terminal phases AFTER i. The previous `<= 1` check gave
+                // up whenever only one non-terminal phase remained — meaning
+                // the very last phase was never attempted after any earlier
+                // failure. Use `< 1` (i.e. zero) so the runner only gives up
+                // when there's truly nothing left to try.
                 let remainingCount = phases[i...].filter({ !$0.status.isTerminal }).count
-                if remainingCount <= 1 {
+                if remainingCount < 1 {
                     state = .failed("Phase '\(phases[i].name)' failed: \(phases[i].reviewErrors ?? "unknown error")")
                     return
                 }
@@ -451,7 +478,19 @@ final class AutonomousTaskRunner: ObservableObject {
             let data = try JSONEncoder().encode(snapshot)
             let url = BiscuitsStorage.directory(named: "v2")
                 .appendingPathComponent("TaskRunnerSnapshot.json")
+            // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112/#113/#114):
+            // the atomic-write creates a temp file at the process umask (0022 ->
+            // 0644, world-readable) before the OS rename commits it into place.
+            // TaskRunnerSnapshot contains the original user prompt, the LLM-
+            // authored overall goal, every phase's description and result body,
+            // and the active conversation ID — users routinely paste
+            // credentials/tokens/PII into autonomous task prompts. Narrow the
+            // birth mode to 0600 via umask wrap; belt-and-suspenders setAttributes
+            // covers any pre-existing file being overwritten.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         } catch {
             BiscuitsLog.autonomous.error("AutonomousTaskRunner: snapshot save failed — \(error.localizedDescription)")
         }
@@ -502,10 +541,13 @@ final class AutonomousTaskRunner: ObservableObject {
             return true
         }
 
-        // Self-debug loop: up to maxDebugAttempts
-        phases[index].reviewErrors = reviewResult.errors
+        // Self-debug loop: up to maxDebugAttempts. Track the latest review
+        // errors so each debug attempt targets the CURRENT failures, not the
+        // stale errors from the original review.
+        var currentErrors = reviewResult.errors
+        phases[index].reviewErrors = currentErrors
         for attempt in 1...maxDebugAttempts {
-            guard !Task.isCancelled, state != .paused else { break }
+            guard !Task.isCancelled, !pauseRequested else { break }
 
             phases[index].status = .debugging
             phases[index].debugAttempts = attempt
@@ -515,7 +557,7 @@ final class AutonomousTaskRunner: ObservableObject {
 
             let debugSuccess = await selfDebug(
                 phaseIndex: index,
-                errors: reviewResult.errors,
+                errors: currentErrors,
                 attempt: attempt,
                 conversation: &conversation
             )
@@ -537,7 +579,8 @@ final class AutonomousTaskRunner: ObservableObject {
                     saveConversation?(conversation)
                     return true
                 }
-                phases[index].reviewErrors = reReview.errors
+                currentErrors = reReview.errors
+                phases[index].reviewErrors = currentErrors
             }
         }
 
@@ -693,7 +736,10 @@ final class AutonomousTaskRunner: ObservableObject {
             let modelGaveUp = conversation.messages.suffix(3)
                 .filter { $0.role == .assistant }
                 .contains { msg in
-                    let lower = (msg.text ?? "").lowercased()
+                    // BUG FIX (LOW-3): `msg.text` is non-optional `String`,
+                    // so `?? ""` was dead code that generated a compiler
+                    // warning and obscured the type.
+                    let lower = msg.text.lowercased()
                     return lower.contains("cannot fix") || lower.contains("unable to fix")
                         || lower.contains("don't know how to fix") || lower.contains("can't fix")
                         || lower.contains("beyond my ability")
@@ -739,6 +785,7 @@ final class AutonomousTaskRunner: ObservableObject {
         originalPrompt = ""
         overallGoal = ""
         activeConversationID = nil
+        pauseRequested = false
     }
 
     // MARK: - Crash Recovery
@@ -764,17 +811,26 @@ final class AutonomousTaskRunner: ObservableObject {
             overallGoal = snapshot.overallGoal
             totalCostUSD = snapshot.totalCostUSD
             startedAt = snapshot.startedAt
-            currentPhaseIndex = snapshot.currentPhaseIndex
             activeConversationID = snapshot.conversationID
 
             phases = snapshot.phases.map { p in
                 var phase = TaskPhase(index: p.index, name: p.name, description: p.description)
+                // BUG FIX: preserve the snapshot's UUID so SwiftUI's
+                // `ForEach(runner.phases)` does not re-mount every row after
+                // restore — the previous code generated fresh UUIDs and made
+                // identity comparisons across a crash boundary impossible.
+                phase.id = p.id
                 phase.status = PhaseStatus(rawValue: p.status) ?? .pending
                 phase.debugAttempts = p.debugAttempts
                 phase.reviewErrors = p.reviewErrors
                 phase.result = p.result
                 return phase
             }
+            // BUG FIX: clamp `currentPhaseIndex` into the valid range so a
+            // corrupted snapshot with an out-of-range value cannot trap on
+            // the `currentPhaseIndex..<phases.count` range construction in
+            // `executeRemainingPhases`. A negative index would also trap.
+            currentPhaseIndex = max(0, min(snapshot.currentPhaseIndex, phases.count))
 
             // Set state to paused so the user can choose to resume
             state = .paused

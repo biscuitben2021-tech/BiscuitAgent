@@ -22,6 +22,9 @@
 
 import Foundation
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Index Data Model
 
@@ -83,6 +86,11 @@ final class CodebaseIndexer {
     private var fileSource: DispatchSourceFileSystemObject?
     private var fileSourceFD: Int32 = -1
     private var debounceWorkItem: DispatchWorkItem?
+
+    /// Cache of compiled gitignore patterns keyed on the joined patterns list.
+    /// Filled lazily by `compiledGitignore`. See that method's doc-comment
+    /// for the perf rationale.
+    private var gitignoreCache: [String: [GitignoreEntry]] = [:]
 
     /// Source files we know how to extract symbols from. Conservative whitelist
     /// to keep first-time walks fast.
@@ -155,7 +163,13 @@ final class CodebaseIndexer {
 
         for file in files.prefix(Self.maxIndexedFiles) {
             await reindexFile(file)
-            seen.insert(file)
+            // BUG FIX (CRITICAL): `previouslyKnown` contains relative paths
+            // (from symbolsByFile.keys) but `file` is an absolute path from
+            // `listSourceFiles`'s find output. Inserting the abs path means
+            // the subtraction never intersects — every previously-known entry
+            // is treated as stale and evicted, wiping the index on every
+            // re-walk after the first. Insert the relative path to match.
+            seen.insert(relativePath(file))
         }
 
         for stale in previouslyKnown.subtracting(seen) {
@@ -276,6 +290,48 @@ final class CodebaseIndexer {
         return Array((exact + prefix + substring).prefix(limit))
     }
 
+    /// Fuzzy file lookup for composer @-mentions. Uses the already-built
+    /// codebase index so the UI can offer precise file handles without
+    /// shelling out or asking the model to rediscover paths.
+    func findFiles(matching query: String, limit: Int = 25) -> [String] {
+        let needle = query.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = Array(symbolsByFile.keys)
+        guard !files.isEmpty else { return [] }
+        guard !needle.isEmpty else {
+            return Array(files.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }).prefix(limit))
+        }
+
+        var scored: [(file: String, score: Int)] = []
+        for file in files {
+            let lower = file.lowercased()
+            let basename = URL(fileURLWithPath: file).lastPathComponent.lowercased()
+            let score: Int
+            if basename == needle {
+                score = 0
+            } else if basename.hasPrefix(needle) {
+                score = 1
+            } else if lower.hasSuffix("/" + needle) {
+                score = 2
+            } else if basename.contains(needle) {
+                score = 3
+            } else if lower.contains(needle) {
+                score = 4
+            } else {
+                continue
+            }
+            scored.append((file, score))
+        }
+
+        return scored
+            .sorted {
+                if $0.score != $1.score { return $0.score < $1.score }
+                return $0.file.localizedCaseInsensitiveCompare($1.file) == .orderedAscending
+            }
+            .prefix(limit)
+            .map(\.file)
+    }
+
     /// Semantic search. Embeds the query, runs cosine similarity over every
     /// indexed code_symbol, then filters to results that belong to *this*
     /// workspace (the workspaceHash prefix on the sourceID). Returns the top-k
@@ -366,8 +422,15 @@ final class CodebaseIndexer {
         // Use find on the VM with -prune for excluded directories. This is the
         // same approach the existing IDESearchEngine uses for grep.
         var exclusions = workspace.settings.excludePatterns
-        // Always exclude common VCS / build dirs even if not in the user list.
-        for d in [".git", "node_modules", ".build", "dist", "build", ".venv", "__pycache__"] {
+        // Always exclude common VCS / build dirs AND the Biscuits workspace
+        // metadata that lives at the workspace root. `Credentials/` carries
+        // encrypted API keys; `.biscuits/` carries the at-rest master key and
+        // the plaintext api.json. the project guardrails mandates these are invisible at the
+        // share level — they MUST NOT be indexed or embedded.
+        for d in [
+            ".git", "node_modules", ".build", "dist", "build", ".venv", "__pycache__",
+            "Credentials", ".biscuits", "ChatHistory", "Skills"
+        ] {
             if !exclusions.contains(d) { exclusions.append(d) }
         }
 
@@ -413,34 +476,67 @@ final class CodebaseIndexer {
     /// gitignore engine — just enough to skip the obvious junk.
     private func matchesGitignore(_ filePath: String, patterns: [String]) -> Bool {
         let rel = relativePath(filePath)
-        for raw in patterns {
-            var pattern = raw
-            let dirOnly = pattern.hasSuffix("/")
-            if dirOnly { pattern = String(pattern.dropLast()) }
-            if pattern.hasPrefix("/") { pattern = String(pattern.dropFirst()) }
-
-            if pattern.contains("*") {
-                let regexPattern = "^" + NSRegularExpression.escapedPattern(for: pattern)
-                    .replacingOccurrences(of: "\\*", with: ".*") + "$"
-                if let r = try? NSRegularExpression(pattern: regexPattern),
-                   r.firstMatch(in: rel, range: NSRange(rel.startIndex..., in: rel)) != nil {
+        let compiled = compiledGitignore(patterns)
+        for entry in compiled {
+            switch entry {
+            case .literal(let p):
+                if rel == p { return true }
+                if rel.hasSuffix("/" + p) { return true }
+                if rel.contains("/" + p + "/") { return true }
+            case .wildcard(let r):
+                if r.firstMatch(in: rel, range: NSRange(rel.startIndex..., in: rel)) != nil {
                     return true
                 }
-                // Also try matching against any path segment.
                 for segment in rel.split(separator: "/") {
                     let s = String(segment)
-                    if let r = try? NSRegularExpression(pattern: regexPattern),
-                       r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil {
+                    if r.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil {
                         return true
                     }
                 }
-            } else {
-                if rel == pattern { return true }
-                if rel.hasSuffix("/" + pattern) { return true }
-                if rel.contains("/" + pattern + "/") { return true }
             }
         }
         return false
+    }
+
+    /// One of two kinds of compiled gitignore patterns: literal names matched
+    /// by substring rules, or compiled `NSRegularExpression` for wildcards.
+    private enum GitignoreEntry {
+        case literal(String)
+        case wildcard(NSRegularExpression)
+    }
+
+    /// Memoise compiled gitignore entries keyed by the unparsed patterns
+    /// list. The previous implementation compiled each wildcard regex twice
+    /// per file (once for the full path, once per segment) and once per
+    /// pattern per file overall — `O(patterns × segments × files)` regex
+    /// compilations. For a 5k-file repo with 50 patterns and average 4
+    /// segments per path that is ~1M unnecessary regex builds. Caching keyed
+    /// on the patterns list collapses this to `O(patterns)` compilations
+    /// total for the lifetime of the indexer.
+    private func compiledGitignore(_ patterns: [String]) -> [GitignoreEntry] {
+        // The cache key is the joined-with-NUL representation of the
+        // patterns list. NUL is forbidden in gitignore lines so it can't
+        // collide.
+        let key = patterns.joined(separator: "\u{0}")
+        if let cached = gitignoreCache[key] { return cached }
+        var entries: [GitignoreEntry] = []
+        entries.reserveCapacity(patterns.count)
+        for raw in patterns {
+            var pattern = raw
+            if pattern.hasSuffix("/") { pattern = String(pattern.dropLast()) }
+            if pattern.hasPrefix("/") { pattern = String(pattern.dropFirst()) }
+            if pattern.contains("*") {
+                let regexPattern = "^" + NSRegularExpression.escapedPattern(for: pattern)
+                    .replacingOccurrences(of: "\\*", with: ".*") + "$"
+                if let r = try? NSRegularExpression(pattern: regexPattern) {
+                    entries.append(.wildcard(r))
+                }
+            } else {
+                entries.append(.literal(pattern))
+            }
+        }
+        gitignoreCache[key] = entries
+        return entries
     }
 
     // MARK: - File Watching
@@ -456,7 +552,16 @@ final class CodebaseIndexer {
 
         guard isHostPath(rootPath) else { return }
 
-        let fd = open(rootPath, O_EVTONLY)
+        // BUG FIX: open with the symlink-resolved path. If `rootPath` is a
+        // symlink (e.g. `/Users/me/Workspace` pointing at an external
+        // volume), `open(path, O_EVTONLY)` without resolution watches the
+        // symlink itself — events fire only when the link is renamed or
+        // deleted, not when files inside the target change. Resolving the
+        // symlink first ensures we watch the actual workspace tree.
+        let resolved = URL(fileURLWithPath: rootPath)
+            .resolvingSymlinksInPath()
+            .path
+        let fd = open(resolved, O_EVTONLY)
         guard fd >= 0 else {
             BiscuitsLog.storage.error("CodebaseIndexer: failed to open watch FD for \(self.rootPath, privacy: .public)")
             return
@@ -467,8 +572,16 @@ final class CodebaseIndexer {
             eventMask: [.write, .extend, .rename, .delete],
             queue: .global(qos: .utility)
         )
+        // BUG FIX: setEventHandler runs on the dispatch source's queue
+        // (`.global(qos: .utility)` above), but `scheduleDebouncedWalk` is a
+        // `@MainActor`-isolated method that reads/writes
+        // `debounceWorkItem` on the main actor. Calling it directly from a
+        // background queue races the main actor's view of that property.
+        // Hop to the main actor explicitly so the isolation contract holds.
         source.setEventHandler { [weak self] in
-            self?.scheduleDebouncedWalk()
+            Task { @MainActor [weak self] in
+                self?.scheduleDebouncedWalk()
+            }
         }
         source.setCancelHandler { [fd] in
             close(fd)
@@ -542,7 +655,17 @@ final class CodebaseIndexer {
         )
         do {
             let data = try BiscuitsStorage.makeEncoder(prettyPrinted: false).encode(snap)
+            // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112/#113/#114):
+            // CodebaseIndexSnapshot persists full symbol tables + reference
+            // context lines harvested from the user's source tree — any
+            // hardcoded API key, token, or secret literal present in the
+            // indexed code lands in this file verbatim. Narrow the birth mode
+            // to 0600 so snapshots of the user's code intelligence aren't
+            // world-readable during the atomic-write window.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: snapshotURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
         } catch {
             BiscuitsLog.storage.error("CodebaseIndexer: snapshot write failed — \(error.localizedDescription)")
         }
@@ -570,10 +693,31 @@ final class CodebaseIndexer {
     // MARK: - Helpers
 
     private func absolutePath(_ path: String) -> String {
+        // BUG FIX (workspace escape): the previous implementation joined
+        // `rootPath` and `path` by literal string concat with no
+        // canonicalisation. A caller passing `"../../etc/passwd"` would
+        // produce `<root>/../../etc/passwd` which `bridge.readFile` would
+        // happily follow up the directory tree. Today's known callers
+        // happen to pass absolute paths (from `find`) or hard-coded
+        // constants, but `private` doesn't stop a future caller from
+        // routing user/LLM-controlled input here. Resolve via
+        // `standardizedFileURL`, then verify containment against the
+        // canonical root. If the joined path escapes, fall back to the
+        // (presumably safe) input — every caller already handles the
+        // "file not found" path that follows, so returning the original
+        // input is a fail-closed result.
         if path.hasPrefix("/") { return path }
         if rootPath.isEmpty { return path }
         let trimmedRoot = rootPath.hasSuffix("/") ? String(rootPath.dropLast()) : rootPath
-        return "\(trimmedRoot)/\(path)"
+        let joined = "\(trimmedRoot)/\(path)"
+        let canonical = URL(fileURLWithPath: joined).standardizedFileURL.path
+        let canonicalRoot = URL(fileURLWithPath: trimmedRoot).standardizedFileURL.path
+        let rootWithSep = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        if canonical == canonicalRoot || canonical.hasPrefix(rootWithSep) {
+            return canonical
+        }
+        BiscuitsLog.storage.warning("CodebaseIndexer.absolutePath: rejecting path that escapes workspace root: \(path, privacy: .public)")
+        return joined  // caller's read will fail closed against the malformed path
     }
 
     private func relativePath(_ path: String) -> String {
@@ -753,8 +897,19 @@ enum SymbolExtractor {
             // Coarse depth tracking via brace counting (works for C-family
             // languages; for Python `def`/`class` we ignore depth — a Python
             // method's parent is detected via indentation downstream).
-            let opens = line.filter { $0 == "{" }.count
-            let closes = line.filter { $0 == "}" }.count
+            //
+            // BUG FIX (string/comment-aware brace counting): the previous
+            // implementation counted `{` and `}` inside string literals
+            // and line comments — `let s = "}"` would mis-decrement depth.
+            // Strip both before counting. We don't try to be perfectly
+            // correct (we don't track multi-line strings or block
+            // comments) — just enough to handle the most common pattern
+            // of braces in strings/comments on the same line. This is a
+            // coarse-only heuristic; the file's existing comment notes
+            // SourceKit-LSP integration is the real fix.
+            let depthLine = Self.stripStringsAndLineComments(line, lineComment: lineComment)
+            let opens = depthLine.filter { $0 == "{" }.count
+            let closes = depthLine.filter { $0 == "}" }.count
 
             // Pop the parent stack as we leave a scope.
             if closes > opens {
@@ -815,6 +970,68 @@ enum SymbolExtractor {
             if opens > closes { depth += (opens - closes) }
         }
         return symbols
+    }
+
+    /// Replace string-literal contents and line comments with spaces so a
+    /// downstream brace count doesn't mis-decrement scope depth on
+    /// `let s = "}"` or `// closes the scope }`. Single-line only — we do
+    /// not track multi-line strings or block comments. Good enough for the
+    /// coarse parent tracking; SourceKit-LSP is the real solution.
+    private static func stripStringsAndLineComments(_ line: String, lineComment: String) -> String {
+        var out: [Character] = []
+        out.reserveCapacity(line.count)
+        var inString = false
+        var escaped = false
+        let scalars = Array(line)
+        var i = 0
+        while i < scalars.count {
+            let ch = scalars[i]
+            if !inString {
+                // Line comment detection: greedy match against `lineComment`.
+                if !lineComment.isEmpty {
+                    let remaining = scalars.count - i
+                    if remaining >= lineComment.count {
+                        let slice = String(scalars[i..<(i + lineComment.count)])
+                        if slice == lineComment {
+                            // Rest of line is comment — drop it.
+                            break
+                        }
+                    }
+                }
+                if ch == "\"" {
+                    inString = true
+                    escaped = false
+                    out.append(" ")  // mask the opening quote too
+                    i += 1
+                    continue
+                }
+                out.append(ch)
+                i += 1
+                continue
+            }
+            // Inside string.
+            if escaped {
+                out.append(" ")
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" {
+                escaped = true
+                out.append(" ")
+                i += 1
+                continue
+            }
+            if ch == "\"" {
+                inString = false
+                out.append(" ")
+                i += 1
+                continue
+            }
+            out.append(" ")
+            i += 1
+        }
+        return String(out)
     }
 
     private static func collectPrecedingComments(

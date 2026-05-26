@@ -109,12 +109,18 @@ final class VerifyCompletionTool: AgentToolProvider {
     }
 
     func isReadOnly(_ toolName: String) -> Bool {
-        // Verification reads/probes only — claim runners check existence,
-        // command exit codes, and HTTP status codes. They do not write files.
-        // (commandSucceeds is the one place a poorly-chosen claim could mutate
-        // state, but the convention is that commands are read-only checks like
-        // `python3 weather.py`. Permission matrix can override per-deployment.)
-        true
+        // CRITICAL: returning true unconditionally lets `commandSucceeds`
+        // run arbitrary shell through `bridge.exec` while telling the
+        // PermissionMatrix and mutation-status escalation that this tool
+        // has no side effects. Return false so the matrix's `.confirm`
+        // rule on `verify_completion` actually fires. There is currently
+        // NO per-claim shape gate — a pure `fileExists` claim still pays
+        // the same confirmation cost as a `commandSucceeds` claim. That
+        // is the conservative trade until a claim-aware classifier lands.
+        // Also disables result caching for the gate, which is intended:
+        // an `urlReturns` probe against a remote endpoint can change
+        // between turns and stale-cached "success" would be deceptive.
+        false
     }
 
     // MARK: - Claim Decoding

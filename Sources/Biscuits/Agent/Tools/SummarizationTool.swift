@@ -134,8 +134,11 @@ final class SummarizationTool: AgentToolProvider {
             throw AssistantServiceError.noModelConfigured
         }
 
+        // BUG FIX: local providers (Ollama, LM Studio) use authMethod=.none
+        // and have no API key. Mirror AssistantService.resolveAuthCredential:
+        // only require a non-empty credential for non-local providers.
         let credential = settings.apiKey.trimmedBiscuitsValue
-        guard !credential.isEmpty else {
+        if !settings.modelProvider.isLocal && credential.isEmpty {
             throw AssistantServiceError.noModelConfigured
         }
 
@@ -146,7 +149,10 @@ final class SummarizationTool: AgentToolProvider {
         var request: URLRequest
         let body: [String: Any]
         if settings.modelProvider.usesAnthropicAPI {
-            let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages")!
+            guard !settings.resolvedBaseURL.isEmpty,
+                  let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages") else {
+                throw AssistantServiceError.apiError("No Anthropic API endpoint configured.")
+            }
             request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -158,9 +164,29 @@ final class SummarizationTool: AgentToolProvider {
                 "system": system,
                 "messages": messages
             ]
+        } else if settings.modelProvider.usesGoogleAPI {
+            // BUG FIX: Google Gemini uses a different endpoint shape, header,
+            // and body format. The generic OpenAI branch produced 404s.
+            let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let model = settings.resolvedModelName
+            guard !base.isEmpty, !model.isEmpty,
+                  let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
+                throw AssistantServiceError.apiError("No Google API endpoint configured.")
+            }
+            request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+            body = [
+                "systemInstruction": ["parts": [["text": system]]],
+                "contents": [["role": "user", "parts": [["text": "Summarize the following:\n\n\(user)"]]]]
+            ]
         } else {
             let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let url = URL(string: "\(base)/v1/chat/completions")!
+            guard !base.isEmpty,
+                  let url = URL(string: "\(base)/v1/chat/completions") else {
+                throw AssistantServiceError.apiError("No OpenAI API endpoint configured.")
+            }
             request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -186,11 +212,26 @@ final class SummarizationTool: AgentToolProvider {
             data = d
         }
 
-        // Parse response
+        // Parse response — check for error bodies first.
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if let errorObj = json?["error"] as? [String: Any],
+           let errMsg = errorObj["message"] as? String {
+            throw AssistantServiceError.apiError("Summarization rejected: \(errMsg)")
+        }
+        if let detail = json?["detail"] as? String {
+            throw AssistantServiceError.apiError("Summarization rejected: \(detail)")
+        }
         if settings.modelProvider.usesAnthropicAPI {
             if let content = json?["content"] as? [[String: Any]],
                let text = content.first?["text"] as? String {
+                return text
+            }
+        } else if settings.modelProvider.usesGoogleAPI {
+            // Gemini response: candidates[0].content.parts[0].text
+            if let candidates = json?["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]],
+               let text = parts.first?["text"] as? String {
                 return text
             }
         } else {

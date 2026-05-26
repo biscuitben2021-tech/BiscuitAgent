@@ -193,7 +193,7 @@ struct AgentPickerView: View {
         case "gray", "grey": return .gray
         default:
             if name.hasPrefix("#") { return Color(hex: name) }
-            return Color(hex: "#C89B3C") // Default gold accent
+            return DesignSystem.accent // Default gold accent
         }
     }
 }

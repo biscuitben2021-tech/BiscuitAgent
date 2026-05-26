@@ -102,14 +102,17 @@ final class SkillGapDetector {
 
     /// Detect requests where the router couldn't find a good tool match.
     private func detectMissingCapabilities(since: Date) -> [SkillGap] {
-        // Look for events with no tool match (error events with "Unknown tool" in the content)
-        let errorEvents = eventStore.query(type: .error, since: since, limit: 100)
+        // Look for tool-call events that failed with TOOL_ERROR — these are
+        // the ones emitted by AssistantService/CodeActRPCWatcher when tool
+        // dispatch fails. We query .toolCall (not .error) because TOOL_ERROR
+        // is only attached to .toolCall rows.
+        let toolCallEvents = eventStore.query(type: .toolCall, since: since, limit: 500)
         var gaps: [SkillGap] = []
 
-        // Group errors that indicate missing tools
+        // Count events that indicate missing/unmatched tools
         var missingToolErrors = 0
-        for event in errorEvents {
-            if event.errorCode == "TOOL_ERROR" || event.toolName == nil {
+        for event in toolCallEvents {
+            if event.errorCode == "TOOL_ERROR" {
                 missingToolErrors += 1
             }
         }
@@ -117,7 +120,7 @@ final class SkillGapDetector {
         if missingToolErrors >= 3 {
             gaps.append(SkillGap(
                 type: .missing,
-                description: "\(missingToolErrors) requests couldn't find a matching tool in the last \(Int(Date().timeIntervalSince(since) / 3600)) hours",
+                description: "\(missingToolErrors) requests couldn't find a matching tool in the recent lookback window",
                 evidence: ["unmatchedRequests: \(missingToolErrors)"],
                 severity: min(Double(missingToolErrors) * 0.15, 0.85)
             ))

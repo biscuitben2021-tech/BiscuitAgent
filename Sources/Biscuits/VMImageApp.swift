@@ -1,5 +1,10 @@
 import AppKit
 import Foundation
+import Vision
+import CoreImage
+#if canImport(Darwin)
+import Darwin
+#endif
 
 @MainActor
 final class VMImageApp: ObservableObject, VMApp {
@@ -19,10 +24,19 @@ final class VMImageApp: ObservableObject, VMApp {
     /// during unit tests), we fall back to the legacy `/root/images/` path.
     var workspaceOrganizer: WorkspaceOrganizer?
 
+    /// Workspace handle — injected by `AppCoordinator.adoptWorkspace`. Needed
+    /// for the OCR tools (Tier 1 §1.3) which take LLM-supplied paths and
+    /// MUST route them through `WorkspaceHandle.resolveSubpath`.
+    weak var workspace: WorkspaceHandle?
+
     @Published var galleryPaths: [String] = []
 
+    /// Maximum image file size the OCR tools will process. 50 MB per the
+    /// plan — an OOM guard for accidentally-giant PNGs.
+    static let maxOCRImageBytes: Int = 50 * 1024 * 1024
+
     var appID: String { "preview" }
-    var providedToolNames: [String] { ["image_generate", "image_list", "image_describe", "image_screenshot", "image_screenshot_window", "image_analyze_screenshot"] }
+    var providedToolNames: [String] { ["image_generate", "image_list", "image_describe", "image_screenshot", "image_screenshot_window", "image_analyze_screenshot", "image_ocr", "image_ocr_structured"] }
 
     private var bridge: LinuxBridge? { vmState.linuxBridge }
     /// Legacy path — kept as a fallback when the workspace organizer is not
@@ -44,6 +58,14 @@ final class VMImageApp: ObservableObject, VMApp {
         self.vmState = vmState
     }
 
+    /// POSIX single-quote wrap with `'\''` escape for embedded apostrophes.
+    /// Same construction as `VMTerminalApp.shellQuote` (fix #26). Used so a
+    /// workspace-rooted directory path containing a single quote cannot
+    /// break out of a `mkdir -p '...'` command.
+    fileprivate static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     func onOpen(windowID: UUID) { refreshGallery() }
     func onClose(windowID: UUID) {}
 
@@ -55,8 +77,10 @@ final class VMImageApp: ObservableObject, VMApp {
         Task {
             if let bridge {
                 let dir = targetImagesDir
-                // Ensure images dir exists
-                let _ = await bridge.exec("mkdir -p '\(dir)'", timeout: 5)
+                // Ensure images dir exists. Quote via the POSIX helper so a
+                // workspace path that contains a single quote (user-chosen
+                // on setup) can't break out of the shell string.
+                let _ = await bridge.exec("mkdir -p \(Self.shellQuote(dir))", timeout: 5)
                 var allPaths: [String] = []
                 if let nodes = try? await bridge.listDirectory(dir) {
                     allPaths.append(contentsOf: nodes.filter { !$0.isDirectory }.map { $0.path })
@@ -130,12 +154,35 @@ final class VMImageApp: ObservableObject, VMApp {
                     "window_id": MCPToolHelper.stringProp("Optional: specific window to capture (pid:index format)")
                 ], required: ["query"]),
                 format: format
+            ),
+            MCPToolHelper.tool(
+                name: "image_ocr",
+                description: "Extract text from an image via Apple's Vision framework (on-device). Returns recognized text blocks with bounding-box coordinates. File size capped at 50 MB.",
+                schema: MCPToolHelper.schema(properties: [
+                    "path": MCPToolHelper.stringProp("Workspace-relative path to the image."),
+                    "languages": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "Optional BCP-47 language codes (e.g. ['en-US', 'fr-FR']). Defaults to ['en-US']. Invalid codes are rejected."
+                    ],
+                    "recognition_level": MCPToolHelper.stringProp("'accurate' (slower, better) or 'fast'. Default: 'accurate'.")
+                ], required: ["path"]),
+                format: format
+            ),
+            MCPToolHelper.tool(
+                name: "image_ocr_structured",
+                description: "OCR an image and return structured paragraph/line blocks instead of a flat string. Useful for receipts, tables, and forms where layout matters.",
+                schema: MCPToolHelper.schema(properties: [
+                    "path": MCPToolHelper.stringProp("Workspace-relative path to the image.")
+                ], required: ["path"]),
+                format: format
             )
         ]
     }
 
     func isReadOnly(_ toolName: String) -> Bool {
-        ["image_list", "image_describe", "image_analyze_screenshot"].contains(toolName)
+        ["image_list", "image_describe", "image_analyze_screenshot",
+         "image_ocr", "image_ocr_structured"].contains(toolName)
     }
 
     func describeToolCall(_ call: ToolCall) -> String {
@@ -150,6 +197,10 @@ final class VMImageApp: ObservableObject, VMApp {
             return "Capturing window screenshot"
         case "image_analyze_screenshot":
             return "Analyzing screenshot: \(call.arguments["query"]?.stringValue?.prefix(40) ?? "...")"
+        case "image_ocr":
+            return "OCR image: \(call.arguments["path"]?.stringValue ?? "")"
+        case "image_ocr_structured":
+            return "Structured OCR: \(call.arguments["path"]?.stringValue ?? "")"
         default: return call.name
         }
     }
@@ -170,6 +221,10 @@ final class VMImageApp: ObservableObject, VMApp {
             return await executeWindowScreenshot(call)
         case "image_analyze_screenshot":
             return await executeAnalyzeScreenshot(call)
+        case "image_ocr":
+            return await executeOCR(call)
+        case "image_ocr_structured":
+            return await executeOCRStructured(call)
         default:
             return ToolResultPayload(toolCallID: call.id, content: "Unknown tool: \(call.name)", isError: true)
         }
@@ -192,7 +247,7 @@ final class VMImageApp: ObservableObject, VMApp {
         let apiKey: String
         if settings.modelProvider == .openAI {
             apiKey = settings.apiKey
-        } else if let key = KeychainHelper.shared.loadAPIKey(for: "openAI"), !key.isEmpty {
+        } else if let key = CredentialStore.shared.loadAPIKey(for: "openAI"), !key.isEmpty {
             apiKey = key
         } else {
             return ToolResultPayload(toolCallID: call.id, content: "OpenAI API key required for image generation. Add one in Settings.", isError: true)
@@ -216,6 +271,9 @@ final class VMImageApp: ObservableObject, VMApp {
         req.timeoutInterval = 120
 
         do {
+            // SSRF: hardcoded host (api.openai.com) for DALL-E. LLM controls
+            // the prompt body; resolved hostname is not LLM-influenced.
+            // See audit table in SSRFGuardedFetcher.swift.
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let errBody = String(data: data, encoding: .utf8) ?? "Unknown error"
@@ -230,31 +288,45 @@ final class VMImageApp: ObservableObject, VMApp {
             }
 
             let fileName = "generated_\(Int(Date().timeIntervalSince1970)).png"
-            // Prefer the workspace organizer — `image_generate` never receives
-            // an explicit path argument, so the destination is always implicit.
-            // Route the filename through `resolve(filename:hint: .image)` to
-            // pick the bucket, then save: that handles directory creation,
-            // shared-dir upload, AND fires the auto-export hook in one shot.
-            let linuxPath: String
-            if let organizer = workspaceOrganizer,
-               settingsStore?.settings.autoOrganizeEnabled ?? true {
-                _ = organizer.resolve(filename: fileName, hint: .image)
+            // BUG FIX (write-to-Downloads contract, WorkspaceHandle.swift:203-217):
+            // `image_generate` is explicitly listed in the WorkspaceHandle
+            // default-write-path contract as a tool whose bare-name outputs
+            // must land under `<workspace>/Downloads/`. The prior behaviour
+            // routed through `workspaceOrganizer.save(kind: .image,...)`
+            // which dropped the file under `/root/Workspace/Images/` — the
+            // auto-organized bucket. That silently bucketed agent output
+            // into a category-specific folder, which is exactly what the
+            // updated contract was written to prevent (see VMFilesApp.swift:136,
+            // VMNotesApp.swift:77, and VMIDEApp.swift:497 for the sibling
+            // tool paths that already follow the Downloads rule). Route
+            // through `VMFilesApp.downloadsVMPath` so the Linux VM path
+            // matches what the other tools emit, then use the bridge's
+            // shared-dir upload fast path directly (the organizer's tmp-
+            // stage dance handles the same pipeline but on a non-Downloads
+            // target).
+            let linuxPath = VMFilesApp.downloadsVMPath(filename: fileName)
+            if let bridge {
                 do {
-                    linuxPath = try await organizer.save(kind: .image, filename: fileName, data: imageData)
+                    let transferDir = bridge.sharedDirectory.appendingPathComponent(".transfer")
+                    try FileManager.default.createDirectory(at: transferDir, withIntermediateDirectories: true)
+                    let tempFile = transferDir.appendingPathComponent(UUID().uuidString + ".png")
+                    // BUG FIX (audit 29 — TOCTOU drift from fix #126): the
+                    // atomic-write tempfile was born at the process umask
+                    // (0022 → 0644 world-readable) before VM upload. Generated
+                    // images may carry user-prompt context referencing PII;
+                    // narrow to 0600 from birth via umask wrap + belt-and-
+                    // suspenders setAttributes for any pre-existing file.
+                    let oldMask = umask(0o077)
+                    defer { umask(oldMask) }
+                    try imageData.write(to: tempFile)
+                    try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: tempFile.path)
+                    try await bridge.uploadFile(from: tempFile, to: linuxPath)
+                    try? FileManager.default.removeItem(at: tempFile)
                 } catch {
                     return ToolResultPayload(toolCallID: call.id, content: "Failed to save generated image: \(error.localizedDescription)", isError: true)
                 }
             } else {
-                // Fallback: legacy flat path.
-                linuxPath = "\(imagesDir)/\(fileName)"
-                if let bridge {
-                    let transferDir = bridge.sharedDirectory.appendingPathComponent(".transfer")
-                    try FileManager.default.createDirectory(at: transferDir, withIntermediateDirectories: true)
-                    let tempFile = transferDir.appendingPathComponent(UUID().uuidString + ".png")
-                    try imageData.write(to: tempFile)
-                    try await bridge.uploadFile(from: tempFile, to: linuxPath)
-                    try? FileManager.default.removeItem(at: tempFile)
-                }
+                return ToolResultPayload(toolCallID: call.id, content: "Linux VM not available", isError: true)
             }
 
             refreshGallery()
@@ -272,7 +344,7 @@ final class VMImageApp: ObservableObject, VMApp {
             return ToolResultPayload(toolCallID: call.id, content: "Linux VM not available", isError: true)
         }
         let dir = targetImagesDir
-        let _ = await bridge.exec("mkdir -p '\(dir)'", timeout: 5)
+        let _ = await bridge.exec("mkdir -p \(Self.shellQuote(dir))", timeout: 5)
         var files = (try? await bridge.listDirectory(dir))?.filter { !$0.isDirectory } ?? []
         // Merge in legacy /root/images/ for backwards compat.
         if dir != imagesDir {
@@ -458,7 +530,14 @@ final class VMImageApp: ObservableObject, VMApp {
                     let transferDir = bridge.sharedDirectory.appendingPathComponent(".transfer")
                     try FileManager.default.createDirectory(at: transferDir, withIntermediateDirectories: true)
                     let tempFile = transferDir.appendingPathComponent(UUID().uuidString + ".png")
+                    // BUG FIX (audit 29 — TOCTOU drift from fix #126):
+                    // screenshot-analyze pngs may capture password fields,
+                    // banking sessions, PII. Narrow to 0600 from birth via
+                    // umask wrap.
+                    let oldMask = umask(0o077)
+                    defer { umask(oldMask) }
                     try pngData.write(to: tempFile)
+                    try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: tempFile.path)
                     try await bridge.uploadFile(from: tempFile, to: savedPath)
                     try? FileManager.default.removeItem(at: tempFile)
                 }
@@ -515,7 +594,13 @@ final class VMImageApp: ObservableObject, VMApp {
                     let transferDir = bridge.sharedDirectory.appendingPathComponent(".transfer")
                     try FileManager.default.createDirectory(at: transferDir, withIntermediateDirectories: true)
                     let tempFile = transferDir.appendingPathComponent(UUID().uuidString + ".png")
+                    // BUG FIX (audit 29 — TOCTOU drift from fix #126):
+                    // screenshot pngs may capture password fields, banking
+                    // sessions, PII. Narrow to 0600 from birth via umask wrap.
+                    let oldMask = umask(0o077)
+                    defer { umask(oldMask) }
                     try pngData.write(to: tempFile)
+                    try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: tempFile.path)
                     try await bridge.uploadFile(from: tempFile, to: linuxPath)
                     try? FileManager.default.removeItem(at: tempFile)
                 }
@@ -525,6 +610,248 @@ final class VMImageApp: ObservableObject, VMApp {
             return ToolResultPayload(toolCallID: call.id, content: "Screenshot saved to \(linuxPath) (\(pngData.count / 1024)KB, \(Int(size.width))x\(Int(size.height)))")
         } catch {
             return ToolResultPayload(toolCallID: call.id, content: "Failed to save screenshot: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: - OCR (Tier 1 §1.3)
+    //
+    // Vision framework runs entirely on-device. Languages are whitelisted
+    // against `VNRecognizeTextRequest.supportedRecognitionLanguages` before
+    // ever touching the request object — the LLM cannot pass a made-up
+    // locale string through. Recognition level is an enum, not an arbitrary
+    // string. File size is capped at 50 MB.
+    //
+    // `recognizeText` (the internal helper) is also called by
+    // `VMPDFApp.pdf_ocr` — one code path, two entry points. That's why it
+    // takes `CGImage` rather than a path: the PDF path rasterises each page
+    // to an image before handing off.
+
+    /// OCR an image file at a workspace-relative path. Returns a flat
+    /// string: one recognised block per line, with bounding-box coordinates
+    /// prefixing each line.
+    private func executeOCR(_ call: ToolCall) async -> ToolResultPayload {
+        guard let path = call.arguments["path"]?.stringValue else {
+            return ToolResultPayload(toolCallID: call.id, content: "Missing path", isError: true)
+        }
+        let recognitionStr = call.arguments["recognition_level"]?.stringValue ?? "accurate"
+        let level: VNRequestTextRecognitionLevel = (recognitionStr == "fast") ? .fast : .accurate
+
+        // Language whitelist. Start from the user-supplied list (defaults to
+        // en-US), then filter against Vision's actual supported set for the
+        // chosen recognition level. An unsupported code is rejected with a
+        // clear error — we do NOT silently ignore it.
+        let requested: [String]
+        if let arr = call.arguments["languages"]?.arrayValue {
+            requested = arr.compactMap { $0.stringValue }
+            if requested.isEmpty {
+                return ToolResultPayload(toolCallID: call.id,
+                                         content: "languages[] cannot be empty", isError: true)
+            }
+        } else {
+            requested = ["en-US"]
+        }
+        let validatedLanguages: [String]
+        do {
+            validatedLanguages = try Self.validateLanguages(requested, level: level)
+        } catch let e as OCRError {
+            return ToolResultPayload(toolCallID: call.id, content: e.localizedDescription, isError: true)
+        } catch {
+            return ToolResultPayload(toolCallID: call.id, content: error.localizedDescription, isError: true)
+        }
+
+        guard let cgImage = loadOCRImage(path: path) else {
+            return ToolResultPayload(toolCallID: call.id,
+                                     content: "Failed to open image at \(path). Check the path, size (<=50 MB), and format.",
+                                     isError: true)
+        }
+        let blocks = await recognizeTextBlocks(cgImage: cgImage,
+                                               languages: validatedLanguages,
+                                               recognitionLevel: level)
+        if blocks.isEmpty {
+            return ToolResultPayload(toolCallID: call.id, content: "(no text recognised)")
+        }
+        let lines = blocks.map { block -> String in
+            let rect = block.boundingBox
+            let bboxStr = String(format: "[%.3f,%.3f,%.3f,%.3f]", rect.origin.x, rect.origin.y,
+                                 rect.size.width, rect.size.height)
+            return "\(bboxStr) \(block.text)"
+        }
+        return ToolResultPayload(toolCallID: call.id, content: lines.joined(separator: "\n"))
+    }
+
+    /// Structured OCR: group recognised text into paragraph-ish clusters
+    /// based on vertical proximity. Useful for receipts and forms. Output
+    /// is JSON (as a string) so the agent can parse fields.
+    private func executeOCRStructured(_ call: ToolCall) async -> ToolResultPayload {
+        guard let path = call.arguments["path"]?.stringValue else {
+            return ToolResultPayload(toolCallID: call.id, content: "Missing path", isError: true)
+        }
+        guard let cgImage = loadOCRImage(path: path) else {
+            return ToolResultPayload(toolCallID: call.id,
+                                     content: "Failed to open image at \(path). Check the path, size (<=50 MB), and format.",
+                                     isError: true)
+        }
+        let blocks = await recognizeTextBlocks(cgImage: cgImage,
+                                               languages: ["en-US"],
+                                               recognitionLevel: .accurate)
+        if blocks.isEmpty {
+            return ToolResultPayload(toolCallID: call.id, content: "{\"paragraphs\": []}")
+        }
+        // Cluster by vertical midpoint with a tolerance of 1.2x the block's
+        // own height. This produces "rows" roughly the way humans do.
+        var sorted = blocks.sorted { a, b in
+            a.boundingBox.origin.y > b.boundingBox.origin.y
+        }
+        var paragraphs: [[OCRBlock]] = []
+        while !sorted.isEmpty {
+            let seed = sorted.removeFirst()
+            let seedY = seed.boundingBox.midY
+            let tol = max(seed.boundingBox.height * 1.2, 0.02)
+            var group = [seed]
+            sorted.removeAll { block in
+                if abs(block.boundingBox.midY - seedY) <= tol {
+                    group.append(block)
+                    return true
+                }
+                return false
+            }
+            // Sort within the row left-to-right.
+            group.sort { $0.boundingBox.origin.x < $1.boundingBox.origin.x }
+            paragraphs.append(group)
+        }
+
+        let lines = paragraphs.map { row in
+            let text = row.map(\.text).joined(separator: " ")
+            let bbox = Self.unionBoundingBox(row.map(\.boundingBox))
+            return [
+                "text": text,
+                "bbox": [bbox.origin.x, bbox.origin.y, bbox.size.width, bbox.size.height]
+            ] as [String: Any]
+        }
+        let payload = ["paragraphs": lines] as [String: Any]
+        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
+        let str = String(decoding: data, as: UTF8.self)
+        return ToolResultPayload(toolCallID: call.id, content: str)
+    }
+
+    /// Publicly callable OCR helper so `VMPDFApp.pdf_ocr` can rasterise a
+    /// PDF page to a `CGImage` and then call into the same recogniser the
+    /// `image_ocr` tool uses. Returns a single flat-string body (one line
+    /// per recognised block).
+    func recognizeText(cgImage: CGImage,
+                       languages: [String],
+                       recognitionLevel: VNRequestTextRecognitionLevel) async -> String {
+        let blocks = await recognizeTextBlocks(cgImage: cgImage,
+                                               languages: languages,
+                                               recognitionLevel: recognitionLevel)
+        return blocks.map(\.text).joined(separator: "\n")
+    }
+
+    /// Internal: load an image from a workspace path, refusing >50 MB files
+    /// and failing closed on path-resolution errors.
+    private func loadOCRImage(path: String) -> CGImage? {
+        guard let ws = workspace else { return nil }
+        let url: URL
+        do {
+            url = try ws.resolveSubpath(path, containment: .workspaceExcludingCreds)
+        } catch {
+            return nil
+        }
+        // File-size check BEFORE allocating image memory.
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.intValue,
+           size > Self.maxOCRImageBytes {
+            return nil
+        }
+        // NSImage follows symlinks, but the URL has already been
+        // containment-checked so any symlink would point inside the
+        // workspace. Still, use the URL-based constructor directly to get
+        // predictable behaviour.
+        guard let nsImage = NSImage(contentsOf: url) else { return nil }
+        var rect = CGRect(origin: .zero, size: nsImage.size)
+        return nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
+    /// Run a Vision `VNRecognizeTextRequest` and return structured results.
+    private func recognizeTextBlocks(cgImage: CGImage,
+                                     languages: [String],
+                                     recognitionLevel: VNRequestTextRecognitionLevel) async -> [OCRBlock] {
+        await withCheckedContinuation { (cont: CheckedContinuation<[OCRBlock], Never>) in
+            let request = VNRecognizeTextRequest { request, _ in
+                guard let observations = request.results as? [VNRecognizedTextObservation] else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let blocks: [OCRBlock] = observations.compactMap { obs in
+                    guard let candidate = obs.topCandidates(1).first else { return nil }
+                    return OCRBlock(text: candidate.string, boundingBox: obs.boundingBox)
+                }
+                cont.resume(returning: blocks)
+            }
+            request.recognitionLevel = recognitionLevel
+            request.recognitionLanguages = languages
+            request.usesLanguageCorrection = true
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try handler.perform([request])
+                } catch {
+                    cont.resume(returning: [])
+                }
+            }
+        }
+    }
+
+    /// Validate a list of BCP-47 codes against Vision's supported set. On
+    /// unknown codes throw — the LLM has to use a real locale.
+    static func validateLanguages(_ requested: [String],
+                                  level: VNRequestTextRecognitionLevel) throws -> [String] {
+        let supported: [String]
+        do {
+            supported = try VNRecognizeTextRequest.supportedRecognitionLanguages(
+                for: level, revision: VNRecognizeTextRequestRevision3
+            )
+        } catch {
+            // Fall back to the best-known baseline so we don't completely
+            // fail closed when the revision is unavailable on the running
+            // OS build.
+            supported = ["en-US"]
+        }
+        let supportedSet = Set(supported.map { $0.lowercased() })
+        var validated: [String] = []
+        for code in requested {
+            if supportedSet.contains(code.lowercased()) {
+                validated.append(code)
+            } else {
+                throw OCRError.unsupportedLanguage(code, supported)
+            }
+        }
+        return validated
+    }
+
+    private static func unionBoundingBox(_ boxes: [CGRect]) -> CGRect {
+        guard let first = boxes.first else { return .zero }
+        return boxes.dropFirst().reduce(first) { $0.union($1) }
+    }
+}
+
+/// Single OCR block: recognised text + its normalised bounding box.
+struct OCRBlock {
+    let text: String
+    /// Bounding box in Vision coordinates: origin bottom-left, values in [0, 1].
+    let boundingBox: CGRect
+}
+
+/// Errors surfaced to the agent for OCR-specific failure modes.
+enum OCRError: LocalizedError {
+    case unsupportedLanguage(String, [String])
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedLanguage(let code, let supported):
+            let preview = supported.prefix(8).joined(separator: ", ")
+            return "Language '\(code)' is not supported by the Vision text recogniser. Supported (first few): \(preview)…"
         }
     }
 }

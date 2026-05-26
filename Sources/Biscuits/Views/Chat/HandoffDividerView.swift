@@ -15,7 +15,7 @@ struct HandoffDividerView: View {
             // Divider line
             HStack(spacing: 8) {
                 Rectangle()
-                    .fill(Color(hex: "#C89B3C").opacity(0.3))
+                    .fill(DesignSystem.accent.opacity(0.3))
                     .frame(height: 1)
 
                 HStack(spacing: 4) {
@@ -24,10 +24,10 @@ struct HandoffDividerView: View {
                     Text("Agent Handoff")
                         .font(.caption2.weight(.semibold))
                 }
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
 
                 Rectangle()
-                    .fill(Color(hex: "#C89B3C").opacity(0.3))
+                    .fill(DesignSystem.accent.opacity(0.3))
                     .frame(height: 1)
             }
 
@@ -38,7 +38,7 @@ struct HandoffDividerView: View {
                     .foregroundColor(.secondary)
                 Image(systemName: "arrow.right")
                     .font(.system(size: 9))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 Text("\(toEmoji) \(toAgent)")
                     .font(.caption.weight(.medium))
                     .foregroundColor(.primary)

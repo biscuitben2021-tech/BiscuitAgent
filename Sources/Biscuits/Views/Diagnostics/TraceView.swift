@@ -25,7 +25,7 @@ struct TraceView: View {
     /// The assistant message id that issued this turn. Events emitted while
     /// processing it carry this id in `messageID`.
     let turnID: UUID
-    @ObservedObject var chatVM: ChatViewModel
+    var chatVM: ChatViewModel?
     @Binding var isPresented: Bool
 
     @State private var spans: [TraceSpan] = []
@@ -346,7 +346,7 @@ struct TraceView: View {
                 detailRow("Depth", "\(span.depth) (sub-agent)")
             }
             Spacer()
-            if span.canJumpToChat {
+            if chatVM != nil, span.canJumpToChat {
                 Button {
                     handleClick(span)
                 } label: {
@@ -482,7 +482,7 @@ struct TraceView: View {
     private func handleClick(_ span: TraceSpan) {
         // Sub-agent spans link back to the parent message; everything else
         // jumps to the assistant message that issued this turn.
-        chatVM.jumpToMessage(conversationID: conversationID, messageID: turnID)
+        chatVM?.jumpToMessage(conversationID: conversationID, messageID: turnID)
         isPresented = false
     }
 
@@ -780,10 +780,24 @@ enum OTLPExporter {
     }
 
     /// 8-byte span id derived from the event id (a UUID string). Stable across exports.
+    ///
+    /// BUG FIX (MEDIUM): the previous implementation took the FIRST 8 bytes
+    /// of the 16-byte UUID. RFC 4122 v1 UUIDs share a timestamp prefix,
+    /// and v4 UUIDs fix several version/variant bits in the same region,
+    /// so two distinct event IDs recorded close together produced identical
+    /// prefixes — Jaeger/Tempo treat duplicate span IDs as malformed and
+    /// either drop or merge spans. Hash all 16 bytes via the same FNV-1a
+    /// fold the fallback path uses, so every byte of the UUID contributes
+    /// to the truncated id.
     private static func spanIDHex(_ eventID: String) -> String {
         if let uuid = UUID(uuidString: eventID) {
             let bytes = withUnsafeBytes(of: uuid.uuid) { Array($0) }
-            return bytes.prefix(8).map { String(format: "%02x", $0) }.joined()
+            var hash: UInt64 = 1469598103934665603
+            for byte in bytes {
+                hash ^= UInt64(byte)
+                hash = hash &* 1099511628211
+            }
+            return String(format: "%016x", hash)
         }
         // Fall back to a hash of the raw id for non-UUID event ids.
         var hash: UInt64 = 1469598103934665603

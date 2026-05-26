@@ -129,7 +129,9 @@ struct AutonomousTaskView: View {
                     .foregroundColor(.red)
                 Text("Failed")
                     .foregroundColor(.red)
-                    .help(reason)
+                    // BUG FIX: cap help tooltip text — agent-supplied
+                    // reason could be arbitrarily long.
+                    .help(String(reason.prefix(512)))
             }
         }
         .font(.headline)
@@ -191,20 +193,26 @@ struct AutonomousTaskView: View {
                     }
                 }
 
-                Text(phase.description)
+                // BUG FIX: cap agent-supplied text to avoid TextKit measuring
+                // the full string even when lineLimit(2) clips display.
+                // the project guardrails anti-pattern #5.
+                Text(String(phase.description.prefix(2048)))
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(2)
 
                 if let result = phase.result {
-                    Text(result)
+                    // BUG FIX: same cap reasoning for phase summary.
+                    Text(String(result.prefix(1024)))
                         .font(.caption2)
                         .foregroundColor(.green)
                         .lineLimit(1)
                 }
 
                 if let errors = phase.reviewErrors, phase.status == .failed {
-                    Text(errors.prefix(100))
+                    // BUG FIX: convert Substring to String so SwiftUI binds
+                    // a stable type; keep the 100-char cap.
+                    Text(String(errors.prefix(100)))
                         .font(.caption2)
                         .foregroundColor(.red)
                         .lineLimit(2)
@@ -302,7 +310,12 @@ struct AutonomousTaskView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(runner.progressLog) { entry in
+                        // BUG FIX: cap rendered entries at 200 to avoid
+                        // unbounded LazyVStack growth on long-running tasks.
+                        // Full log is preserved on the runner; the view
+                        // only renders the most recent slice (matches
+                        // user's mental model of an "activity tail").
+                        ForEach(renderedLogEntries) { entry in
                             logEntryRow(entry)
                                 .id(entry.id)
                         }
@@ -310,7 +323,7 @@ struct AutonomousTaskView: View {
                     .padding(8)
                 }
                 .onChange(of: runner.progressLog.count) { _ in
-                    if autoScrollLog, let lastID = runner.progressLog.last?.id {
+                    if autoScrollLog, let lastID = renderedLogEntries.last?.id {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo(lastID, anchor: .bottom)
                         }
@@ -319,6 +332,17 @@ struct AutonomousTaskView: View {
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
+    }
+
+    /// BUG FIX: bounded slice of the runner's progress log so the
+    /// LazyVStack never has to lay out an unbounded list. Cap is generous
+    /// (200 entries) and keeps the most recent tail, which is what the
+    /// auto-scroll-to-bottom UX cares about.
+    private var renderedLogEntries: [ProgressEntry] {
+        let cap = 200
+        let log = runner.progressLog
+        if log.count <= cap { return log }
+        return Array(log.suffix(cap))
     }
 
     private func logEntryRow(_ entry: ProgressEntry) -> some View {
@@ -336,7 +360,9 @@ struct AutonomousTaskView: View {
                 .padding(.top, 4)
 
             // Message
-            Text(entry.message)
+            // BUG FIX: cap per-message render to 2 KB. Full message is
+            // preserved on `entry.message` for copy/export use cases.
+            Text(String(entry.message.prefix(2048)))
                 .font(.system(.caption, design: .monospaced))
                 .foregroundColor(logCategoryColor(entry.category))
                 .textSelection(.enabled)

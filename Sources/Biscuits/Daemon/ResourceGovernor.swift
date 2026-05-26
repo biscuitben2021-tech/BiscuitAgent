@@ -45,6 +45,12 @@ final class ResourceGovernor {
     private var consecutiveOverCPU = 0
     private let consecutiveOverCPUTrigger = 4   // 4 × 5s = 20s sustained
 
+    /// BUG FIX: memory pause was firing every sample (5s) while we stayed
+    /// over the cap, which spammed `pauseHandler` and bounced tasks in/out
+    /// of the paused state. Latch the trigger so we fire once per crossing
+    /// and only re-arm after a sample comes back UNDER the cap.
+    private var memoryPauseLatched = false
+
     /// Snapshot returned to clients via `DaemonStatus.cpuPercent / memoryMB`.
     struct Snapshot {
         let cpuPercent: Double
@@ -97,9 +103,18 @@ final class ResourceGovernor {
         var lim = rlimit()
         getrlimit(RLIMIT_AS, &lim)
         let hardCap = rlim_t(memoryHardCapMB * 1024 * 1024 * 2)
-        // Only tighten the cap if it's currently looser than ours. Some
-        // shells inherit a tighter cap from the launchd job manifest.
-        if lim.rlim_max == 0 || lim.rlim_max > hardCap {
+        // BUG FIX: the inherited cap is "no limit" via RLIM_INFINITY
+        // (= (rlim_t)-1), not 0. Treat both RLIM_INFINITY and "looser than
+        // our hardCap" as "tighten me". The previous `== 0` check meant
+        // we never tightened in the typical case (inherited RLIM_INFINITY
+        // is the largest possible rlim_t, so `> hardCap` did fire — but
+        // the explicit `== 0` branch was dead code that obscured intent).
+        // RLIM_INFINITY is the Darwin C macro (rlim_t)-1; SDK 26 stopped
+        // exposing it as a Swift constant, so compute it inline.
+        // Darwin RLIM_INFINITY = ((rlim_t)(((__uint64_t)1 << 63) - 1)) = INT64_MAX,
+        // NOT UInt64.max. Using rlim_t.max would make this branch unreachable.
+        let rlimInfinity = rlim_t(Int64.max)
+        if lim.rlim_max == rlimInfinity || lim.rlim_max > hardCap {
             lim.rlim_cur = hardCap
             lim.rlim_max = hardCap
             if setrlimit(RLIMIT_AS, &lim) != 0 {
@@ -143,12 +158,19 @@ final class ResourceGovernor {
         }
 
         if mem > memoryHardCapMB {
-            BiscuitsLog.assistant.error(
-                "ResourceGovernor: memory \(String(format: "%.0f", mem))MB > cap \(self.memoryHardCapMB)MB — requesting pause"
-            )
-            DispatchQueue.main.async { [weak self] in
-                self?.pauseHandler?()
+            if !memoryPauseLatched {
+                memoryPauseLatched = true
+                BiscuitsLog.assistant.error(
+                    "ResourceGovernor: memory \(String(format: "%.0f", mem))MB > cap \(self.memoryHardCapMB)MB — requesting pause"
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.pauseHandler?()
+                }
             }
+        } else {
+            // Re-arm once we drop back under the cap so a subsequent
+            // genuine over-cap event triggers a new pause.
+            memoryPauseLatched = false
         }
     }
 
@@ -201,7 +223,13 @@ final class ResourceGovernor {
                     totalCPUTimeNS += userNS + sysNS
                 }
             }
-            // Free the thread list — we own it after task_threads().
+            // Deallocate each thread send right, then free the array.
+            // task_threads() hands us send rights that must be individually
+            // released via mach_port_deallocate — without this, every sample
+            // leaks threadCount send rights (~one per live thread).
+            for i in 0..<Int(threadCount) {
+                mach_port_deallocate(mach_task_self_, threads[i])
+            }
             vm_deallocate(
                 mach_task_self_,
                 vm_address_t(UInt(bitPattern: threads)),
@@ -211,6 +239,14 @@ final class ResourceGovernor {
 
         let now = Date().timeIntervalSince1970
         if let last = lastCPUSample {
+            // `totalCPUTimeNS` is a sum over *currently live* threads. When a
+            // thread exits between samples, its accumulated CPU time drops out
+            // of the sum — so this value is NOT monotonic. `UInt64` subtraction
+            // traps in debug and wraps in release; guard explicitly.
+            guard totalCPUTimeNS >= last.totalTime else {
+                lastCPUSample = (totalCPUTimeNS, now)
+                return 0
+            }
             let dtNS = Double(totalCPUTimeNS - last.totalTime)
             let dtWallNS = (now - last.wall) * 1_000_000_000
             lastCPUSample = (totalCPUTimeNS, now)

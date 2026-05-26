@@ -26,8 +26,52 @@ struct WorkspaceFolderBookmark: Identifiable, Codable, Equatable {
         self.id = id
         self.displayName = displayName
         self.bookmarkData = bookmarkData
-        self.mountPoint = mountPoint ?? "/mnt/workspace/\(displayName)"
+        // BUG FIX: sanitize displayName before interpolating into a VM path.
+        // A folder name containing `/`, `..`, or NUL would otherwise produce
+        // a mountPoint that escapes the `/mnt/workspace/` prefix and is
+        // accepted by `BranchTracker.isSafeWorkspacePath` (which only sees
+        // the resulting mountPoint, not the original name). Replace
+        // path-significant characters with `_` so the mountPoint is always
+        // a single component under the workspace prefix.
+        if let explicit = mountPoint {
+            self.mountPoint = explicit
+        } else {
+            let sanitized = Self.sanitizeForMountSegment(displayName)
+            self.mountPoint = "/mnt/workspace/\(sanitized)"
+        }
         self.addedAt = addedAt
+    }
+
+    /// Strip path-significant characters from a folder display name so it
+    /// can safely become a single VM-path segment. `/`, `\`, NUL, and `..`
+    /// are the load-bearing ones; we also collapse leading/trailing dots
+    /// to avoid accidental traversal segments.
+    ///
+    /// BUG FIX (2026-05-18 audit, LOW-D): also strip trailing dots and
+    /// trailing whitespace. `foo.` collapses to `foo` on case-insensitive
+    /// filesystems (collision with a sibling `foo`) and is otherwise an
+    /// unusual mount segment. Same logic for trailing spaces — Windows
+    /// filesystems silently trim them, and visually-distinct mount
+    /// segments are friendlier in the UI.
+    private static func sanitizeForMountSegment(_ raw: String) -> String {
+        var s = raw
+        for bad in ["/", "\\", "\0"] {
+            s = s.replacingOccurrences(of: bad, with: "_")
+        }
+        // Collapse any sequence of dots to a single underscore — `..` and
+        // longer runs are never legitimate as a segment.
+        while s.contains("..") {
+            s = s.replacingOccurrences(of: "..", with: "_")
+        }
+        // Strip leading dots so the mount segment is never hidden /
+        // misinterpreted as a relative-path indicator.
+        while s.hasPrefix(".") { s.removeFirst() }
+        // Strip trailing dots and trailing whitespace (2026-05-18 audit).
+        while let last = s.last, last == "." || last.isWhitespace {
+            s.removeLast()
+        }
+        if s.isEmpty { s = "folder" }
+        return s
     }
 }
 

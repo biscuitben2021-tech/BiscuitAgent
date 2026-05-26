@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Replay Snapshot
 //
@@ -125,6 +128,17 @@ final class ReplaySnapshotBuilder {
     let context: ReplayContext
     private var recordedCalls: [RecordedToolCall] = []
     private let startedAt: Date
+    /// BUG FIX (audit 15, CRITICAL): toolCallIDs belonging to credentials-gated
+    /// calls. Populated by `recordToolCall`; consulted by `finalize` to scrub
+    /// matching tool-role messages inside `conversationAfter`. Fix #98 closed
+    /// the leak in `recordedToolCalls[].result.content`, but the SAME turn is
+    /// also serialized through `ReplaySnapshot.conversationAfter: Conversation`,
+    /// whose `[Message]` includes tool-role messages whose `toolResult.content`
+    /// holds the raw decrypted credential material. Without this scrub, the
+    /// vault secret sits at rest in `Replays/<turnID>.json` even though the
+    /// dedicated ledger has been redacted — exactly the threat fix #98 was
+    /// authored to close, reachable through a parallel code path.
+    private var gatedToolCallIDs: Set<String> = []
 
     init(
         turnID: UUID = UUID(),
@@ -142,11 +156,72 @@ final class ReplaySnapshotBuilder {
     }
 
     /// Append a recorded tool call. Order is auto-assigned.
+    ///
+    /// **Credentials redaction.** Tool calls that read from the encrypted
+    /// credentials vault (`credentials_*` family and `history_read` — see
+    /// `AssistantToolRouter.isCredentialsGatedTool`) have their result body
+    /// replaced with a fixed placeholder BEFORE the snapshot is persisted.
+    /// The full, unredacted payload is what the model saw mid-turn, but
+    /// writing it into the per-turn replay JSON (read/write anywhere in
+    /// Application Support) would defeat the whole point of the vault —
+    /// the decrypted secret would sit at rest on disk. Fix #75 sanitised
+    /// `BiscuitsSettings` for the same class of leak; this closes the
+    /// much bigger hole in `recordedToolCalls`.
     func recordToolCall(call: ToolCall, result: ToolResultPayload, durationMs: Double) {
+        let storedResult: ToolResultPayload
+        if AssistantToolRouter.isCredentialsGatedTool(call.name) && !result.isError {
+            storedResult = ToolResultPayload(
+                toolCallID: result.toolCallID,
+                content: "[REDACTED FROM REPLAY — credentials-gated tool output]",
+                isError: false
+            )
+            // Track the toolCallID so `finalize` can also scrub the matching
+            // tool-role message inside `conversationAfter.messages`.
+            gatedToolCallIDs.insert(result.toolCallID)
+        } else {
+            storedResult = result
+        }
+        // BUG FIX (C2-1, CRITICAL): scrub credentials-gated tool-call arguments
+        // before persisting. `credentials_write` accepts a `value` argument that
+        // is the raw secret — storing it verbatim in the replay JSON defeats the
+        // vault's at-rest encryption. Sanitize by replacing every string-valued
+        // argument with the redaction placeholder for gated tools; preserve
+        // non-sensitive keys (name, reason) only as "[REDACTED]" so the replay
+        // structure is still inspectable.
+        let storedCall: ToolCall
+        if AssistantToolRouter.isCredentialsGatedTool(call.name) {
+            var sanitizedArgs: [String: ToolValue] = [:]
+            for (k, _) in call.arguments {
+                sanitizedArgs[k] = .string("[REDACTED FROM REPLAY — credentials-gated tool argument]")
+            }
+            storedCall = ToolCall(id: call.id, name: call.name, arguments: sanitizedArgs)
+        } else {
+            // BUG FIX (HIGH): non-gated tools that incidentally return tokens
+            // (e.g. browser_fetch echoing an API key, custom_http_* leaking an
+            // Authorization header, email_read with a verification token) were
+            // stored verbatim. the project guardrails mandates that modern access-token
+            // shapes are "scrubbed everywhere" via Redactor.scrub, independent
+            // of conversation context. ConversationExporter already runs
+            // Redactor.scrub on every message; ReplayStore must do the same.
+            storedCall = ToolCall(id: call.id, name: call.name,
+                                 arguments: call.arguments.mapValues { Redactor.scrub($0) })
+        }
+        // Scrub result content for non-gated tools (gated tools already have
+        // the wholesale placeholder from above).
+        let finalResult: ToolResultPayload
+        if storedResult.content != "[REDACTED FROM REPLAY — credentials-gated tool output]" {
+            finalResult = ToolResultPayload(
+                toolCallID: storedResult.toolCallID,
+                content: Redactor.scrub(storedResult.content),
+                isError: storedResult.isError
+            )
+        } else {
+            finalResult = storedResult
+        }
         recordedCalls.append(RecordedToolCall(
             order: recordedCalls.count,
-            call: call,
-            result: result,
+            call: storedCall,
+            result: finalResult,
             durationMs: durationMs,
             timestamp: Date()
         ))
@@ -158,15 +233,24 @@ final class ReplaySnapshotBuilder {
                   inputTokens: Int? = nil,
                   outputTokens: Int? = nil) -> ReplaySnapshot {
         let durationMs = Date().timeIntervalSince(startedAt) * 1000
-        let finalAssistant = conversationAfter.messages
+        // BUG FIX (audit 15, CRITICAL): scrub tool-role messages whose
+        // toolCallID matches a credentials-gated call. Only the PERSISTED
+        // copy is scrubbed — the live in-memory conversation handed to
+        // the model mid-turn is untouched.
+        let scrubbedAfter = redactCredentialsFromConversation(conversationAfter)
+        let finalAssistant = scrubbedAfter.messages
             .last(where: { $0.role == .assistant && !$0.text.trimmedBiscuitsValue.isEmpty })
+        // BUG FIX (HIGH): scrub userMessage for access-token patterns. A user
+        // who pastes a key directly ("test this: sk-proj-...") would have it
+        // stored verbatim in the snapshot's top-level `userMessage` field.
+        let scrubbedUserMessage = Redactor.scrub(userMessage)
         return ReplaySnapshot(
             turnID: turnID,
             conversationID: conversationID,
             createdAt: startedAt,
-            userMessage: userMessage,
+            userMessage: scrubbedUserMessage,
             conversationBefore: conversationBefore,
-            conversationAfter: conversationAfter,
+            conversationAfter: scrubbedAfter,
             recordedToolCalls: recordedCalls,
             finalAssistantMessage: finalAssistant,
             context: context,
@@ -175,6 +259,130 @@ final class ReplaySnapshotBuilder {
             outputTokens: outputTokens,
             note: nil
         )
+    }
+
+    /// Rebuild the conversation with credentials-gated tool messages replaced
+    /// by the same placeholder used in `recordedToolCalls`. `AssistantMessage`
+    /// is a struct with `let toolResult`, so we can't mutate in place — we
+    /// emit a fresh `AssistantMessage` whose `text` and `toolResult.content`
+    /// are the placeholder, preserving `toolCallID`, `role`, `timestamp`,
+    /// and `provenance` so replay determinism isn't broken on shape.
+    private func redactCredentialsFromConversation(_ convo: Conversation) -> Conversation {
+        // BUG FIX (C2-2, CRITICAL): scan the ENTIRE conversation for credentials-
+        // gated tool calls, not just those recorded during this turn. A prior turn
+        // may have called `credentials_read` and the live in-memory conversation
+        // still holds the unredacted result. Without this whole-history scan, Turn
+        // N+1's snapshot leaks Turn N's credential material if Turn N+1 itself
+        // doesn't call any gated tool (the old early-exit `guard` would return
+        // the conversation untouched). Matches `ConversationExporter` lines 87-91.
+        var allGatedIDs = gatedToolCallIDs
+        for msg in convo.messages {
+            if let toolCalls = msg.toolCalls {
+                for tc in toolCalls where AssistantToolRouter.isCredentialsGatedTool(tc.name) {
+                    allGatedIDs.insert(tc.id)
+                }
+            }
+        }
+        guard !allGatedIDs.isEmpty else { return convo }
+        let toolPlaceholder = "[REDACTED FROM REPLAY — credentials-gated tool output]"
+        let assistantPlaceholder = "[REDACTED FROM REPLAY — assistant text echoed after credentials-gated tool call]"
+        var scrubbed = convo
+        scrubbed.messages = convo.messages.map { msg -> AssistantMessage in
+            // Arm 1 — tool-role result for a gated call: wholesale redact.
+            if msg.role == .tool,
+               let tr = msg.toolResult,
+               allGatedIDs.contains(tr.toolCallID),
+               !tr.isError {
+                return AssistantMessage(
+                    id: msg.id,
+                    role: msg.role,
+                    text: toolPlaceholder,
+                    toolCalls: Self.scrubGatedToolCallArgs(msg.toolCalls, gatedIDs: allGatedIDs),
+                    toolResult: ToolResultPayload(
+                        toolCallID: tr.toolCallID,
+                        content: toolPlaceholder,
+                        isError: false
+                    ),
+                    timestamp: msg.timestamp,
+                    metadata: msg.metadata,
+                    provenance: msg.provenance
+                )
+            }
+            // Arm 2 — assistant text after a gated call. the project guardrails mandates
+            // this arm exists alongside the tool-role redaction. Apply the
+            // canonical token scrubber AND a legacy-keyword sweep ("password",
+            // "PEM", "private key", "Authorization: Bearer", "AWS_SECRET",
+            // etc.). The token scrubber misses prose echoes like "the
+            // password is hunter2" because no regex matches them; the
+            // keyword sweep is the safety net. If anything matched, replace
+            // the text wholesale so a partial match doesn't leave a
+            // bisected secret half-redacted.
+            if msg.role == .assistant {
+                if Redactor.containsSensitiveContent(msg.text) {
+                    return AssistantMessage(
+                        id: msg.id,
+                        role: msg.role,
+                        text: assistantPlaceholder,
+                        toolCalls: Self.scrubGatedToolCallArgs(msg.toolCalls, gatedIDs: allGatedIDs),
+                        toolResult: msg.toolResult,
+                        timestamp: msg.timestamp,
+                        metadata: msg.metadata,
+                        provenance: msg.provenance
+                    )
+                }
+                // Also redact reasoningContent — DeepSeek-style providers
+                // surface CoT that may echo the secret verbatim.
+                if let reasoning = msg.reasoningContent {
+                    if Redactor.containsSensitiveContent(reasoning) {
+                        return AssistantMessage(
+                            id: msg.id,
+                            role: msg.role,
+                            text: assistantPlaceholder,
+                            toolCalls: Self.scrubGatedToolCallArgs(msg.toolCalls, gatedIDs: allGatedIDs),
+                            toolResult: msg.toolResult,
+                            timestamp: msg.timestamp,
+                            metadata: msg.metadata,
+                            provenance: msg.provenance
+                        )
+                    }
+                }
+            }
+            // BUG FIX (C2-2): even if the message text didn't trigger
+            // redaction, scrub any gated tool-call arguments it carries so
+            // `credentials_write` `value` args don't leak through the
+            // conversation snapshot.
+            if let tcs = msg.toolCalls, tcs.contains(where: { AssistantToolRouter.isCredentialsGatedTool($0.name) }) {
+                return AssistantMessage(
+                    id: msg.id,
+                    role: msg.role,
+                    text: msg.text,
+                    toolCalls: Self.scrubGatedToolCallArgs(msg.toolCalls, gatedIDs: allGatedIDs),
+                    toolResult: msg.toolResult,
+                    timestamp: msg.timestamp,
+                    metadata: msg.metadata,
+                    provenance: msg.provenance
+                )
+            }
+            return msg
+        }
+        return scrubbed
+    }
+
+    /// BUG FIX (C2-2, CRITICAL): scrub arguments of credentials-gated tool
+    /// calls embedded in conversation messages. The `toolCalls` array on
+    /// assistant-role messages carries the original `call.arguments` dict —
+    /// including the raw `value` from `credentials_write`. This helper
+    /// replaces every string argument with a placeholder for gated tools.
+    private static func scrubGatedToolCallArgs(_ toolCalls: [ToolCall]?, gatedIDs: Set<String>) -> [ToolCall]? {
+        guard let calls = toolCalls else { return nil }
+        return calls.map { tc in
+            guard AssistantToolRouter.isCredentialsGatedTool(tc.name) else { return tc }
+            var sanitized: [String: ToolValue] = [:]
+            for (k, _) in tc.arguments {
+                sanitized[k] = .string("[REDACTED FROM REPLAY — credentials-gated tool argument]")
+            }
+            return ToolCall(id: tc.id, name: tc.name, arguments: sanitized)
+        }
     }
 }
 
@@ -210,7 +418,17 @@ actor ReplayStore {
     func save(_ snapshot: ReplaySnapshot) throws -> URL {
         let url = directory.appendingPathComponent("\(snapshot.turnID.uuidString).json")
         let data = try BiscuitsStorage.makeEncoder().encode(snapshot)
+        // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112): the atomic
+        // write creates a temp file at process umask (typically 0022 → 0644,
+        // world-readable) BEFORE any chmod narrows it. Replay snapshots contain
+        // full conversation transcripts, tool outputs, fetched web pages,
+        // email bodies, and (on turns that bypass #98/#99 gating) could still
+        // hold PII — narrow the birth mode to 0600 via umask wrap.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try data.write(to: url, options: .atomic)
+        // Belt-and-suspenders for any pre-existing file being overwritten.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         appendToIndex(snapshot)
         pruneIfNeeded()
         return url
@@ -514,12 +732,50 @@ final class ReplayMockToolProvider: AgentToolProvider {
 // MARK: - Settings Sanitizer
 
 extension BiscuitsSettings {
-    /// Returns a copy with API keys and OAuth client IDs blanked. Used by
-    /// `ReplayStore` so persisted snapshots never contain credentials.
+    /// Returns a copy with every sensitive/credential-adjacent field blanked.
+    /// Used by `ReplayStore` so persisted snapshots under `Replays/` never
+    /// contain credentials or host-identifying configuration.
+    ///
+    /// The prior implementation only blanked `apiKey` and `googleClientID`
+    /// and left `openAIClientID` (encrypted OAuth client ID added in
+    /// audit #21), `apiBaseURL`, `specialInstructions`, and the whole
+    /// `emailConfig` (IMAP/SMTP host + username) untouched. Those values
+    /// were written straight into per-turn replay JSON, contradicting the
+    /// doc comment in `ReplaySnapshot` that claims sensitive fields are
+    /// "intentionally NOT recorded". Full sanitisation closes that leak
+    /// at the source.
+    ///
+    /// Note: `BiscuitsProfile` entries live on `BiscuitsSettingsStore`
+    /// (an @Published array), not on this value struct, and are not
+    /// included in replay snapshots.
     func sanitizedForReplay() -> BiscuitsSettings {
         var copy = self
+        // Root-level credential / host fields.
         copy.apiKey = ""
+        copy.apiBaseURL = ""
         copy.googleClientID = ""
+        copy.openAIClientID = ""
+        copy.specialInstructions = ""
+        // Email account — hosts and username can identify the user even
+        // without the password (which is stored in Keychain, not here).
+        copy.emailConfig = EmailAccountConfig()
+        // BUG FIX (HIGH): additional fields that leak user identity,
+        // infrastructure, and platform presence into replay snapshots.
+        // SSH host configs (host/user/port, potentially private-key paths).
+        copy.sshHosts = [:]
+        // Security-scoped bookmarks encoding host paths.
+        copy.workspaceFolderBookmarks = []
+        // Agent network peer addresses.
+        copy.agentNetworkPeers = []
+        // User's pre-approved external destinations.
+        copy.domainAllowlist = []
+        // Host-control bundle IDs the user approved.
+        copy.hostControlAllowedBundleIDs = []
+        // Workspace root path is the user's literal home directory path.
+        copy.workspaceRootPath = ""
+        // Platform gateway settings contain per-platform user IDs and
+        // channel IDs the user communicates with.
+        copy.platformGateway = PlatformGatewaySettings()
         return copy
     }
 }

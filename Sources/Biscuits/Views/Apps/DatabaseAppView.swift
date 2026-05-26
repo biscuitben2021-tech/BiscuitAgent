@@ -10,6 +10,15 @@ struct DatabaseAppView: View {
     @State private var showOpenSheet = false
     @State private var newDBName: String = ""
     @State private var rightPane: RightPane = .query
+    // BUG FIX: Cache the schema dump so we don't fire a SQLite round-trip on
+    // every view re-render. Previously `schemaPane` called `app.schemaDump`
+    // inline in the body, which ran a full `sqlite_master` query plus
+    // per-table index/FK scans every time SwiftUI recomputed the view (on
+    // every active-tab switch, query run, list row change, etc.). On a
+    // moderately-sized schema that visibly stuttered the UI. We now pull the
+    // dump only when the user switches to the schema tab or swaps databases.
+    @State private var cachedSchemaDump: String = ""
+    @State private var cachedSchemaKey: String = ""
 
     enum RightPane: String, CaseIterable, Identifiable {
         case query, schema
@@ -287,8 +296,17 @@ struct DatabaseAppView: View {
     }
 
     private func resultTable(_ result: VMDatabaseApp.QueryResult) -> some View {
-        ScrollView([.horizontal, .vertical]) {
-            VStack(alignment: .leading, spacing: 0) {
+        // BUG FIX: the row container was a plain `VStack` which eagerly
+        // builds every row's view on mount. SQLite `db_query` is capped
+        // server-side, but even a few hundred rows of an eager VStack
+        // stalls SwiftUI's layout pass and effectively freezes the result
+        // pane. Switch to `LazyVStack` so only the visible rows are
+        // measured/laid out. Per-cell text is also capped so a single
+        // multi-megabyte BLOB / TEXT column can't blow up TextKit
+        // (the project guardrails UI anti-pattern #5).
+        let cellCap = 4_096
+        return ScrollView([.horizontal, .vertical]) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 // Header row
                 HStack(spacing: 0) {
                     ForEach(Array(result.columns.enumerated()), id: \.offset) { _, col in
@@ -304,7 +322,10 @@ struct DatabaseAppView: View {
                 ForEach(Array(result.rows.enumerated()), id: \.offset) { rowIdx, row in
                     HStack(spacing: 0) {
                         ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell)
+                            let rendered = cell.count <= cellCap
+                                ? cell
+                                : String(cell.prefix(cellCap)) + "…"
+                            Text(rendered)
                                 .font(.system(size: 11, design: .monospaced))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
@@ -324,12 +345,23 @@ struct DatabaseAppView: View {
     private var schemaPane: some View {
         ScrollView {
             if let active = app.activeDB {
-                let dump = (try? app.schemaDump(for: active)) ?? "(failed to read schema)"
-                Text(dump)
+                // BUG FIX (the project guardrails UI anti-pattern #5): a schema dump for a
+                // database with many tables / indexes / foreign keys can
+                // easily reach tens of KB. An unbounded `Text(...)` inside a
+                // ScrollView still forces TextKit to measure the whole
+                // string. Cap at 128 KB; the user can use `db_schema` for the
+                // full content via the tool router.
+                let schemaCap = 131_072
+                let renderedSchema: String = cachedSchemaDump.count <= schemaCap
+                    ? cachedSchemaDump
+                    : String(cachedSchemaDump.prefix(schemaCap)) + "\n\n-- [Schema truncated — \(cachedSchemaDump.count) chars total. Use db_schema for the full dump.] --"
+                Text(renderedSchema)
                     .font(.system(size: 11, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .textSelection(.enabled)
+                    .onAppear { refreshSchemaDumpIfNeeded(for: active) }
+                    .onChange(of: active.path) { _ in refreshSchemaDumpIfNeeded(for: active) }
             } else {
                 VStack(spacing: 8) {
                     Spacer()
@@ -342,6 +374,15 @@ struct DatabaseAppView: View {
             }
         }
         .background(Color(.textBackgroundColor))
+    }
+
+    /// Regenerate the cached schema dump when the active database changes or
+    /// when the schema tab is first shown. Keyed on the database path so
+    /// swapping between two open databases reruns the query exactly once.
+    private func refreshSchemaDumpIfNeeded(for handle: VMDatabaseApp.DatabaseHandle) {
+        guard cachedSchemaKey != handle.path else { return }
+        cachedSchemaKey = handle.path
+        cachedSchemaDump = (try? app.schemaDump(for: handle)) ?? "(failed to read schema)"
     }
 
     // MARK: - Open sheet

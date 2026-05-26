@@ -96,7 +96,10 @@ enum XLSXWriter {
             let si = i + 1
             entries.append(.init(
                 path: "xl/worksheets/sheet\(si).xml",
-                data: worksheetXML(sheet: sheet, stringIndex: stringIndex, hasChart: sheet.chart != nil).d
+                // BUG FIX: only declare hasChart when the sheet also has rows,
+                // otherwise the worksheet XML references a drawing relationship
+                // whose supporting files are never emitted (broken ZIP).
+                data: worksheetXML(sheet: sheet, stringIndex: stringIndex, hasChart: sheet.chart != nil && !sheet.rows.isEmpty).d
             ))
             if let chart = sheet.chart, !sheet.rows.isEmpty {
                 entries.append(.init(path: "xl/worksheets/_rels/sheet\(si).xml.rels",
@@ -110,7 +113,7 @@ enum XLSXWriter {
             }
         }
 
-        return MiniZIP.build(entries: entries)
+        return try MiniZIP.build(entries: entries)
     }
 
     // MARK: - XML Generators
@@ -244,8 +247,23 @@ enum XLSXWriter {
                     let idx = stringIndex[s] ?? 0
                     xml += "<c r=\"\(ref)\" t=\"s\"><v>\(idx)</v></c>"
                 case .number(let n):
-                    let formatted = n.truncatingRemainder(dividingBy: 1) == 0
-                        ? String(Int(n)) : String(n)
+                    // Guard against NaN, ±Inf, and values outside Int's
+                    // representable range -- any of those trap when
+                    // converted via `Int(n)`.
+                    let formatted: String
+                    if !n.isFinite {
+                        formatted = "0"  // OOXML doesn't support NaN/Inf
+                    } else if n.truncatingRemainder(dividingBy: 1) == 0,
+                              let i = Int(exactly: n) {
+                        // Int(exactly:) returns nil for any Double that can't be
+                        // represented as Int without loss -- covers the boundary
+                        // case where Double(Int.max) rounds UP to 2^63, which
+                        // would otherwise pass a `<= Double(Int.max)` range
+                        // check and then trap in `Int(n)`.
+                        formatted = String(i)
+                    } else {
+                        formatted = String(n)
+                    }
                     xml += "<c r=\"\(ref)\"><v>\(formatted)</v></c>"
                 case .boolean(let b):
                     xml += "<c r=\"\(ref)\" t=\"b\"><v>\(b ? 1 : 0)</v></c>"
@@ -428,11 +446,17 @@ enum XLSXWriter {
     // MARK: - Helpers
 
     /// Convert 0-based column index → Excel column letter (A, B, ..., Z, AA, AB, ...).
+    /// BUG FIX: clamp negative inputs to 0 so a hostile/buggy caller can't trap
+    /// on the `UnicodeScalar(...)!` force-unwrap when `n % 26` returns negative.
+    /// Excel column 0 is "A"; anything below that is meaningless.
     static func colLetter(_ index: Int) -> String {
         var result = ""
-        var n = index
+        var n = max(0, index)
         while true {
-            result = String(UnicodeScalar(65 + (n % 26))!) + result
+            // `n % 26` is in 0...25 because we clamped to non-negative above.
+            // 65 + 0...25 → 65...90 → 'A'...'Z' which is a valid Unicode scalar.
+            let scalar = UnicodeScalar(65 + (n % 26)) ?? UnicodeScalar(65)!
+            result = String(scalar) + result
             n = n / 26 - 1
             if n < 0 { break }
         }
@@ -445,20 +469,48 @@ enum XLSXWriter {
     }
 
     /// Quote sheet name for use in chart formula references.
+    /// Sheet names containing `<`, `>`, or `&` must be XML-escaped before
+    /// being emitted into OOXML; otherwise Excel rejects the workbook
+    /// with "we found a problem with some content" and refuses to open.
     private static func sheetNameRef(_ name: String) -> String {
+        let xmlEscaped = esc(name)
         if name.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) != nil {
-            return "'\(name.replacingOccurrences(of: "'", with: "''"))'"
+            // BUG FIX: previously this ran two passes — first `&apos;` → `''`
+            // (correctly converting the XML form of an apostrophe back to the
+            // Excel-doubled literal form), then `'` → `''`. The second pass
+            // re-doubled each apostrophe in the already-doubled `''` sequence,
+            // turning `O'Reilly` into `O''''Reilly` (four apostrophes) which
+            // Excel parses as an empty quoted segment + literal `Reilly`,
+            // breaking the formula reference. Since `esc(name)` has already
+            // converted every literal `'` to `&apos;`, the single `&apos;`→`''`
+            // pass is sufficient.
+            let apostropheEscaped = xmlEscaped
+                .replacingOccurrences(of: "&apos;", with: "''")
+            return "'\(apostropheEscaped)'"
         }
-        return name
+        return xmlEscaped
     }
 
-    /// XML-escape special characters.
+    /// XML-escape special characters and strip XML 1.0-illegal control chars.
+    /// XML 1.0 forbids U+0000–U+0008, U+000B, U+000C, U+000E–U+001F entirely
+    /// (they cannot be represented even as numeric entities). Stripping them
+    /// prevents Excel from rejecting the workbook as corrupt.
     private static func esc(_ s: String) -> String {
-        s.replacingOccurrences(of: "&", with: "&amp;")
-         .replacingOccurrences(of: "<", with: "&lt;")
-         .replacingOccurrences(of: ">", with: "&gt;")
-         .replacingOccurrences(of: "\"", with: "&quot;")
-         .replacingOccurrences(of: "'", with: "&apos;")
+        // First strip illegal control characters.
+        let cleaned = String(s.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            // Allow TAB (0x09), LF (0x0A), CR (0x0D); strip all other U+0000–U+001F
+            if v <= 0x08 { return false }
+            if v == 0x0B || v == 0x0C { return false }
+            if v >= 0x0E && v <= 0x1F { return false }
+            return true
+        })
+        return cleaned
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
     }
 }
 
@@ -472,12 +524,35 @@ private enum MiniZIP {
         let data: Data
     }
 
-    static func build(entries: [Entry]) -> Data {
+    enum ZIPError: LocalizedError {
+        case entryTooLarge(String)
+        case tooManyEntries
+        case archiveTooLarge
+        var errorDescription: String? {
+            switch self {
+            case .entryTooLarge(let path): return "ZIP entry '\(path)' exceeds 4 GB (non-ZIP64 limit)"
+            case .tooManyEntries: return "ZIP archive exceeds 65535 entries (non-ZIP64 limit)"
+            case .archiveTooLarge: return "ZIP archive exceeds 4 GB (non-ZIP64 limit)"
+            }
+        }
+    }
+
+    static func build(entries: [Entry]) throws -> Data {
+        // BUG FIX: guard against UInt32/UInt16 overflow that would trap at runtime.
+        guard entries.count <= 0xFFFF else {
+            throw ZIPError.tooManyEntries
+        }
         var archive = Data()
         var centralHeaders: [(offset: Int, data: Data)] = []
 
         for entry in entries {
+            guard entry.data.count <= 0xFFFF_FFFE else {
+                throw ZIPError.entryTooLarge(entry.path)
+            }
             let offset = archive.count
+            guard offset <= 0xFFFF_FFFE else {
+                throw ZIPError.archiveTooLarge
+            }
             let crc = crc32(entry.data)
             let nameBytes = Data(entry.path.utf8)
             let size = UInt32(entry.data.count)
@@ -523,8 +598,10 @@ private enum MiniZIP {
         }
 
         let cdOffset = archive.count
+        guard cdOffset <= 0xFFFF_FFFE else { throw ZIPError.archiveTooLarge }
         for (_, hdr) in centralHeaders { archive.append(hdr) }
         let cdSize = archive.count - cdOffset
+        guard cdSize <= 0xFFFF_FFFE else { throw ZIPError.archiveTooLarge }
 
         // End of central directory
         archive.appendLE(UInt32(0x06054b50))

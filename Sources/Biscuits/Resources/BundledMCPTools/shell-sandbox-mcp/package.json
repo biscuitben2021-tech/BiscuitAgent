@@ -1,0 +1,27 @@
+{
+  "name": "shell-sandbox-mcp",
+  "version": "1.0.0",
+  "description": "Safety-first shell executor for agents. Default-deny allowlist, timeouts, output caps, resource limits, secret redaction, persistent audit log, dry-run mode.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "shell-sandbox-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "keywords": [
+    "mcp",
+    "shell",
+    "sandbox",
+    "agent",
+    "security"
+  ],
+  "license": "MIT"
+}

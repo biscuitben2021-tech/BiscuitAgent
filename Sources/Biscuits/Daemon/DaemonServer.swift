@@ -22,6 +22,10 @@ final class DaemonServer {
     private let token: String
     private let host: DaemonTaskHost
     private let startTime: Date
+    /// Captured at init from `host.stateMirror`. Read-only RPCs route
+    /// through this — no MainActor hop, no semaphore wait. See
+    /// `DaemonStateMirror.swift` for the rationale.
+    private let stateMirror: DaemonStateMirror
 
     /// Active subscription connections, indexed by an arbitrary key. Each one
     /// has its own writeQueue so a slow consumer can't block other broadcasts.
@@ -37,25 +41,37 @@ final class DaemonServer {
         self.host = host
         self.token = token
         self.startTime = Date()
+        // Capture the mirror reference up front so per-conn threads don't
+        // have to go through `host` (which is @MainActor) just to find it.
+        // `stateMirror` is `nonisolated` on `DaemonTaskHost`, so this read
+        // is safe from any thread. The mirror itself is `@unchecked Sendable`
+        // and serializes via its internal NSLock — see DaemonStateMirror.swift.
+        self.stateMirror = host.stateMirror
     }
 
     // MARK: - Lifecycle
 
+    @MainActor
     func start() throws {
+        // BUG FIX: wire the host's broadcast hook BEFORE accepting connections.
+        // The previous flow opened the listening socket first, then scheduled a
+        // `Task { @MainActor in ... }` to install the handler. The Task could
+        // run AFTER an early client connected and after `taskDidChange` fired
+        // — any state transition in that window silently dropped its
+        // notification. Since `start()` is invoked from `BiscuitsDaemon.runForever`
+        // on the main actor already, marking the method `@MainActor` lets us
+        // install the handler synchronously and only then open the socket. The
+        // `host` is `@MainActor` too, so the assignment is now isolation-safe.
+        host.broadcastHandler = { [weak self] note in
+            self?.broadcast(note)
+        }
+
         try socket.start { [weak self] conn in
             let thread = Thread {
                 self?.handleConnection(conn)
             }
             thread.name = "biscuits.daemon.conn"
             thread.start()
-        }
-
-        // Wire the host's broadcast hook so task state changes get pushed to
-        // every subscriber.
-        Task { @MainActor [weak self] in
-            self?.host.broadcastHandler = { note in
-                self?.broadcast(note)
-            }
         }
 
         BiscuitsLog.assistant.info("DaemonServer listening on \(DaemonProtocolConstants.socketPath, privacy: .public)")
@@ -84,17 +100,42 @@ final class DaemonServer {
         defer { conn.close() }
         var subscriberKey: UUID? = nil
 
+        // Centralised cleanup so every early-return path drops the
+        // subscriber entry from the broadcast map. Before this consolidation
+        // a protocol-version mismatch, auth failure, or shutdown-gate
+        // rejection would `return` without removing the subscriber, leaving
+        // a stale entry that the broadcast loop kept attempting to push
+        // notifications onto a closed socket. (LOW-9.)
+        defer {
+            if let key = subscriberKey {
+                removeSubscriber(key: key)
+            }
+        }
+
         while !conn.isClosed {
             let env: DaemonEnvelope
             do {
                 let body = try conn.readFrame()
                 env = try DaemonFrameCodec.decode(body)
             } catch UnixSocketError.peerClosed {
-                if let key = subscriberKey { removeSubscriber(key: key) }
+                // Cleanup runs via the centralised defer at the top
+                // of this function — no explicit removeSubscriber needed.
                 return
             } catch {
                 BiscuitsLog.assistant.error("DaemonServer read error: \(String(describing: error))")
-                if let key = subscriberKey { removeSubscriber(key: key) }
+                return
+            }
+
+            // 0. Per-frame peer-uid revalidation. The original
+            //    accept-time `getpeereid` already rejected foreign uids,
+            //    but a trusted client process that forks (e.g. a
+            //    Biscuits CLI tool that exec()'d curl without FD_CLOEXEC
+            //    on its end) could leak the socket fd to a child running
+            //    under a different security context. Re-checking every
+            //    frame is the defense-in-depth that catches stale fds
+            //    from defunct trusted processes.
+            if !conn.validatePeerUID() {
+                BiscuitsLog.assistant.error("DaemonServer: per-frame peer-uid revalidation failed — closing connection")
                 return
             }
 
@@ -116,8 +157,15 @@ final class DaemonServer {
             }
 
             // 2. Auth gate.
+            //
+            // Constant-time comparison on the token. The socket is chmod 0600
+            // so only the current user should reach this path, but a byte-by-
+            // byte string `!=` leaks the token prefix through per-frame timing
+            // if any local process (browser extension, homebrew service, even
+            // a compromised curl wrapper) can open the socket. Matches the
+            // posture we already hold for PIN/pairing-token compares.
             let providedToken = env.token ?? ""
-            if providedToken != token {
+            if !Self.constantTimeEquals(providedToken, token) {
                 writeResponse(conn, .error(.unauthorized()), correlationID: env.correlationID)
                 return
             }
@@ -167,8 +215,22 @@ final class DaemonServer {
                 return
 
             default:
-                let response = dispatchOnMain(request: request)
-                writeResponse(conn, response, correlationID: env.correlationID)
+                // Read-only RPCs (`ping`, `status`, `listTasks`, `taskDetail`)
+                // can be answered straight from the thread-safe state mirror.
+                // No MainActor hop. No semaphore wait. The contention reason
+                // is documented at the head of `DaemonStateMirror.swift` —
+                // short version: the daemon's MainActor is also where every
+                // autonomous task runs, so any RPC that bridges to MainActor
+                // sits behind LLM streams that can run for minutes.
+                if let mirrored = answerFromMirror(request: request) {
+                    writeResponse(conn, mirrored, correlationID: env.correlationID)
+                } else {
+                    // Mutating RPC (`submit`, `stop`, `stopAll`) — these
+                    // operate on the live object graph and must run on
+                    // MainActor.
+                    let response = dispatchOnMain(request: request)
+                    writeResponse(conn, response, correlationID: env.correlationID)
+                }
                 if subscriberKey == nil {
                     return  // Non-subscribers: one round-trip and out.
                 }
@@ -176,8 +238,35 @@ final class DaemonServer {
         }
     }
 
-    /// Bridge to MainActor for the host calls. Synchronous from the per-conn
-    /// thread's perspective so the IO loop stays linear.
+    /// Try to answer the request from the thread-safe mirror without crossing
+    /// into MainActor. Returns `nil` when the request is a mutating one that
+    /// must go through `dispatchOnMain`.
+    private func answerFromMirror(request: DaemonRequest) -> DaemonResponse? {
+        switch request {
+        case .ping:
+            // Uptime is recomputed inside `currentStatus()` against the live
+            // wall-clock so the value is fresh even between mirror updates.
+            return .pong(uptime: stateMirror.currentStatus().uptimeSeconds)
+        case .status:
+            return .status(stateMirror.currentStatus())
+        case .listTasks:
+            return .taskList(stateMirror.currentSummaries())
+        case .taskDetail(let id):
+            if let detail = stateMirror.currentDetail(taskID: id) {
+                return .taskDetail(detail)
+            } else {
+                return .error(.unknownTask(id))
+            }
+        case .submitTask, .stopTask, .stopAllTasks,
+             .subscribe, .unsubscribe, .shutdown:
+            return nil
+        }
+    }
+
+    /// Bridge to MainActor for mutating host calls (`submit`, `stop`,
+    /// `stopAll`). Synchronous from the per-conn thread's perspective so the
+    /// IO loop stays linear. Read-only RPCs must NEVER reach this path —
+    /// they go through `answerFromMirror` instead.
     private func dispatchOnMain(request: DaemonRequest) -> DaemonResponse {
         let semaphore = DispatchSemaphore(value: 0)
         var captured: DaemonResponse = .acknowledged
@@ -233,6 +322,14 @@ final class DaemonServer {
             // These are handled by the per-conn loop directly, never routed here.
             return .acknowledged
         }
+    }
+
+    /// Length-safe, constant-time byte compare. Delegates to the shared
+    /// `CryptoUtilities.constantTimeEquals` — see that file for rationale
+    /// and implementation notes. Kept as a thin wrapper so existing
+    /// `Self.constantTimeEquals` call sites don't have to change.
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        CryptoUtilities.constantTimeEquals(a, b)
     }
 
     private func writeResponse(_ conn: UnixSocketConnection, _ response: DaemonResponse, correlationID: UUID) {

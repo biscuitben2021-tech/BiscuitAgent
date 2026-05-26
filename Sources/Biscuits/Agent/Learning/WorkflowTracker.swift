@@ -12,6 +12,13 @@ final class WorkflowTracker {
     private let vectorStore: MemoryVectorStore?
     var promoter: WorkflowSkillPromoter?
 
+    /// BUG FIX (HIGH): Guard against duplicate WorkflowPattern creation caused
+    /// by reentrancy on @MainActor. Two concurrent `recordWorkflow` Tasks can
+    /// both suspend on `findByHash`, both get empty results, and both `save` a
+    /// new pattern with the same hash. This set tracks hashes with an in-flight
+    /// find-or-create sequence so the second Task skips the create path.
+    private var hashesInFlight: Set<String> = []
+
     init(patternStore: WorkflowPatternStore, vectorStore: MemoryVectorStore?) {
         self.patternStore = patternStore
         self.vectorStore = vectorStore
@@ -20,6 +27,19 @@ final class WorkflowTracker {
     /// Called after each successful turn with the full conversation context.
     /// Extracts tool calls from the last turn and records the workflow.
     func recordWorkflow(conversation: Conversation, userText: String) async {
+        // BUG FIX (HIGH): Skip recording entirely when the conversation touched
+        // a credentials-gated tool. The raw `userText` was captured verbatim
+        // into `promptExemplar`, `intentSummary`, and the vector embedding —
+        // three on-disk persistence paths that bypass the redaction chain
+        // the project guardrails documents for credentials-gated conversations. Same threat
+        // model as fixes #98/#99/#150. Skipping is the cleanest fix.
+        let conversationTouchedCredentials = conversation.messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                AssistantToolRouter.isCredentialsGatedTool(call.name)
+            }
+        }
+        guard !conversationTouchedCredentials else { return }
+
         // Extract tool calls from this turn's messages
         let toolSteps = extractToolSteps(from: conversation)
 
@@ -27,6 +47,13 @@ final class WorkflowTracker {
         guard !toolSteps.isEmpty else { return }
 
         let hash = WorkflowPattern.computeHash(toolSteps)
+
+        // BUG FIX (HIGH): prevent duplicate pattern creation from reentrancy.
+        // If another Task is already between findByHash and save for this hash,
+        // skip this recording — the other Task will create the pattern.
+        guard !hashesInFlight.contains(hash) else { return }
+        hashesInFlight.insert(hash)
+        defer { hashesInFlight.remove(hash) }
 
         // Check for existing pattern with the same tool sequence
         let existing = await patternStore.findByHash(hash)

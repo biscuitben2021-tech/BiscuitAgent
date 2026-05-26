@@ -12,7 +12,22 @@ struct TerminalAppView: View {
     @State private var searchText = ""
     @State private var fontSize: CGFloat = 12
     @State private var showToolInstall = false
+    @State private var showClaudeCodeSheet = false
+    @State private var claudeCodePrompt = ""
+    @State private var claudeCodeProjectPath = ""
+    @State private var claudeCodeTimeout = 300
+    @State private var claudeCodeUseBranch = true
+    @State private var isRunningClaudeCode = false
     @FocusState private var isInputFocused: Bool
+
+    // BUG FIX: previously the tool-install sheet's environmentObject
+    // fallback was `terminalApp.vmToolRegistry ?? VMToolRegistry(bridge:
+    // nil, settingsStore: nil)`. SwiftUI re-evaluates the sheet content
+    // closure on every body invalidation, so a nil vmToolRegistry meant a
+    // brand-new VMToolRegistry was constructed (and `loadPersistedState`
+    // hit disk) per body redraw. Hoist the fallback into a `@StateObject`
+    // so the placeholder is built at most once for the view's lifetime.
+    @StateObject private var fallbackToolRegistry = VMToolRegistry(bridge: nil, settingsStore: nil)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,8 +53,11 @@ struct TerminalAppView: View {
         }
         .sheet(isPresented: $showToolInstall) {
             ToolInstallView()
-                .environmentObject(terminalApp.vmToolRegistry ?? VMToolRegistry(bridge: nil, settingsStore: nil))
+                .environmentObject(terminalApp.vmToolRegistry ?? fallbackToolRegistry)
                 .environmentObject(vmState)
+        }
+        .sheet(isPresented: $showClaudeCodeSheet) {
+            claudeCodeRunSheet
         }
     }
 
@@ -139,6 +157,23 @@ struct TerminalAppView: View {
                 .foregroundColor(.secondary)
 
             Spacer()
+
+            Button {
+                terminalApp.focusClaudeCodeSession()
+                if claudeCodeProjectPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    claudeCodeProjectPath = terminalApp.workingDirectory
+                }
+                showClaudeCodeSheet = true
+            } label: {
+                Label("Claude Code", systemImage: "sparkles.rectangle.stack")
+                    .font(.system(size: 10))
+                    .labelStyle(.titleAndIcon)
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Run Claude Code in the Terminal")
+
+            Divider().frame(height: 14)
 
             // Font size controls
             Button {
@@ -264,10 +299,10 @@ struct TerminalAppView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Biscuits Linux Terminal")
+            Text("Biscuits AgentOS Terminal")
                 .foregroundColor(.green.opacity(0.6))
                 .font(.system(size: fontSize, weight: .semibold, design: .monospaced))
-            Text("Full Linux shell. Type commands below or let the AI agent work.")
+            Text("Sandboxed zsh — typing here shares the same session as the agent.")
                 .foregroundColor(.gray)
                 .font(.system(size: fontSize - 1, design: .monospaced))
         }
@@ -348,6 +383,92 @@ struct TerminalAppView: View {
         .background(Color.black.opacity(0.9))
     }
 
+    private var claudeCodeRunSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack")
+                    .font(.system(size: 18))
+                    .foregroundColor(.purple)
+                Text("Claude Code")
+                    .font(.system(size: 16, weight: .semibold))
+                Spacer()
+                Button {
+                    showClaudeCodeSheet = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .disabled(isRunningClaudeCode)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Task")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                TextEditor(text: $claudeCodePrompt)
+                    .font(.system(size: 12, design: .monospaced))
+                    .frame(minHeight: 150)
+                    .padding(6)
+                    .background(Color.black.opacity(0.8))
+                    .cornerRadius(6)
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Project")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                    TextField("/workspace/project", text: $claudeCodeProjectPath)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Timeout")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Stepper("\(claudeCodeTimeout)s", value: $claudeCodeTimeout, in: 30...1800, step: 30)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 128)
+                }
+            }
+
+            Toggle(isOn: $claudeCodeUseBranch) {
+                Label("Branch", systemImage: "arrow.triangle.branch")
+                    .font(.system(size: 12))
+            }
+            .toggleStyle(.checkbox)
+
+            HStack {
+                Button {
+                    terminalApp.focusClaudeCodeSession()
+                    commandInput = "claude "
+                    showClaudeCodeSheet = false
+                    isInputFocused = true
+                } label: {
+                    Label("Manual", systemImage: "terminal")
+                }
+                .disabled(isRunningClaudeCode)
+
+                Spacer()
+
+                Button {
+                    runClaudeCodeFromSheet()
+                } label: {
+                    Label(isRunningClaudeCode ? "Running" : "Run", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    isRunningClaudeCode ||
+                    claudeCodePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(18)
+        .frame(width: 560)
+    }
+
     // MARK: - Actions
 
     private func executeCommand() {
@@ -356,18 +477,53 @@ struct TerminalAppView: View {
         commandInput = ""
         terminalApp.addToHistory(cmd)
         terminalApp.appendOutput("$ \(cmd)", kind: .input)
+
+        // Defense-in-depth blocklist — same gate the MCP `terminal_run` path
+        // applies. Without this the user could type `rm -rf /` and bypass
+        // the safety net that the agent has to go through.
+        if let blockedReason = VMTerminalApp.validateCommand(cmd) {
+            terminalApp.appendOutput("Command blocked: \(blockedReason)", kind: .error)
+            return
+        }
+
         Task {
-            let result = await terminalApp.bridge.exec(cmd, timeout: 30)
+            // Route through `interactiveExec` (the same call site the MCP
+            // `terminal_run` tool uses) so the user-typed shell shares one
+            // `AgentOSShellSession` with the agent. That means `cd`,
+            // `export`, and the like persist across both user and agent
+            // commands — previously the user path used the one-shot
+            // `bridge.exec(...)` which spawned a fresh shell every time
+            // and dropped pwd/env.
+            let result = await terminalApp.bridge.interactiveExec(cmd, timeout: 30)
             if !result.stdout.isEmpty {
                 terminalApp.appendOutput(result.stdout, kind: result.exitCode == 0 ? .output : .error)
             }
-            // Track working directory changes
-            if cmd.hasPrefix("cd ") || cmd == "cd" {
-                let pwdResult = await terminalApp.bridge.exec("pwd", timeout: 5)
-                let newDir = pwdResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !newDir.isEmpty {
-                    terminalApp.workingDirectory = newDir
-                }
+            // Mirror the session's tracked pwd back into the UI so the
+            // prompt + tab title update after `cd`. Empty string means the
+            // bridge had no session and fell back to one-shot exec.
+            if !result.workingDirectory.isEmpty {
+                terminalApp.workingDirectory = result.workingDirectory
+            }
+        }
+    }
+
+    private func runClaudeCodeFromSheet() {
+        let prompt = claudeCodePrompt
+        let projectPath = claudeCodeProjectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = projectPath.isEmpty ? terminalApp.workingDirectory : projectPath
+        isRunningClaudeCode = true
+        terminalApp.focusClaudeCodeSession()
+        showClaudeCodeSheet = false
+        Task {
+            _ = await terminalApp.runClaudeCode(
+                prompt: prompt,
+                projectPath: path,
+                timeout: claudeCodeTimeout,
+                useGitBranch: claudeCodeUseBranch
+            )
+            await MainActor.run {
+                claudeCodePrompt = ""
+                isRunningClaudeCode = false
             }
         }
     }
@@ -380,6 +536,12 @@ struct TerminalAppView: View {
 
     // MARK: - Filtering
 
+    // BUG FIX: `filteredLines` and `matchCount` both used to run a full
+    // O(n) `outputLines.filter { ... }` per body redraw. The body
+    // referenced both, so every keystroke in the search field walked the
+    // entire (potentially thousand-line) buffer twice and lowercased every
+    // line twice. Compute the filtered slice once and derive matchCount
+    // from its `.count` so we only walk the buffer once per redraw.
     private var filteredLines: [VMTerminalApp.TerminalLine] {
         guard isSearching, !searchText.isEmpty else {
             return terminalApp.outputLines
@@ -389,9 +551,8 @@ struct TerminalAppView: View {
     }
 
     private var matchCount: Int {
-        guard !searchText.isEmpty else { return 0 }
-        let query = searchText.lowercased()
-        return terminalApp.outputLines.filter { $0.text.lowercased().contains(query) }.count
+        guard isSearching, !searchText.isEmpty else { return 0 }
+        return filteredLines.count
     }
 
     // MARK: - Helpers

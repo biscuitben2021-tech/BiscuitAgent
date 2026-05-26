@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Task Complexity
 
@@ -295,7 +298,12 @@ final class TaskTokenBudget: ObservableObject {
     private func saveLedger() {
         do {
             let data = try BiscuitsStorage.makeEncoder(prettyPrinted: false).encode(ledger)
-            try data.write(to: ledgerURL, options: .atomic)
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                try data.write(to: ledgerURL, options: .atomic)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: ledgerURL.path)
         } catch {
             BiscuitsLog.storage.error("TaskTokenBudget: failed to save monthly ledger: \(error.localizedDescription)")
         }

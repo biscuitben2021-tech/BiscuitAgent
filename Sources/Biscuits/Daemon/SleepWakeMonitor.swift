@@ -46,6 +46,11 @@ final class SleepWakeMonitor {
     /// Start observing. Throws nothing — IOKit returning a zero port is the
     /// only failure mode and we just log it.
     func start() {
+        // Tear down any prior registration so start() is idempotent.
+        // Without this, a second call leaks the first IOKit registration
+        // and dangles the old refConBox raw pointer (use-after-free).
+        if refConBox != nil { stop() }
+
         let box = SleepWakeRefBox(monitor: self)
         self.refConBox = box
 
@@ -81,6 +86,22 @@ final class SleepWakeMonitor {
     }
 
     func stop() {
+        // BUG FIX: Cleanup order matters here. Apple's reference pattern is
+        // 1) IODeregisterForSystemPower → no more callbacks can fire,
+        // 2) IOServiceClose(rootPort)  → release service connection,
+        // 3) CFRunLoopRemoveSource     → unhook the source we added,
+        // 4) IONotificationPortDestroy → destroy the notify port last.
+        // Previously the port was destroyed BEFORE deregister, which on
+        // shutdown can land a pending callback against a freed port and
+        // crash with SIGBUS.
+        if notifierObject != 0 {
+            IODeregisterForSystemPower(&notifierObject)
+            notifierObject = 0
+        }
+        if rootPort != 0 {
+            IOServiceClose(rootPort)
+            rootPort = 0
+        }
         if let notifyPort = notifyPortRef {
             CFRunLoopRemoveSource(
                 CFRunLoopGetCurrent(),
@@ -88,17 +109,9 @@ final class SleepWakeMonitor {
                 .defaultMode
             )
             IONotificationPortDestroy(notifyPort)
-        }
-        if notifierObject != 0 {
-            IODeregisterForSystemPower(&notifierObject)
-        }
-        if rootPort != 0 {
-            IOServiceClose(rootPort)
-            rootPort = 0
+            notifyPortRef = nil
         }
         releaseSleepAssertion()
-        notifyPortRef = nil
-        notifierObject = 0
         refConBox = nil
     }
 

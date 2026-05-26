@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 enum VMFileSystemError: LocalizedError {
     case pathEscapesSandbox(String), fileNotFound(String), fileTooLarge, invalidPath(String), operationFailed(String)
@@ -45,14 +48,26 @@ actor VMFileSystem {
         let data = Data(content.utf8)
         guard data.count <= maxFileSize else { throw VMFileSystemError.fileTooLarge }
         try ensureParent(url)
+        // TOCTOU umask wrap (fix #137, drift from #91): legacy VM file store
+        // (notes, code, images) had the same 0644-world-readable window
+        // between atomic-rename and setAttributes. User-authored notes
+        // routinely contain credentials and PII. umask(0o077) + defer.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try data.write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     func writeData(_ path: String, data: Data) throws {
         let url = try resolve(path)
         guard data.count <= maxFileSize else { throw VMFileSystemError.fileTooLarge }
         try ensureParent(url)
+        // TOCTOU umask wrap (fix #137 sibling): binary-write path hits the
+        // same atomic-write defect as `writeFile`.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try data.write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     func readData(_ path: String) throws -> Data {

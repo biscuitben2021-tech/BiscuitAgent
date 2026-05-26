@@ -34,55 +34,173 @@ enum ConversationExporter {
     /// outputs, database results) from leaking through exports or phone sync.
     private static let maxToolResultLength = 2000
 
-    /// Patterns that suggest sensitive content in tool results.
-    private static let sensitivePatterns: [String] = [
-        "-----BEGIN", "-----END",          // PEM keys / certificates
-        "PRIVATE KEY", "SECRET",
-        "password", "passwd", "api_key", "apikey", "token",
-        "AWS_SECRET", "AWS_ACCESS",
-        "Authorization: Bearer",
-    ]
-
     /// Scrub a conversation for export by redacting potentially sensitive
     /// tool results. Returns a copy with tool results truncated and
     /// sensitive patterns masked. Since `AssistantMessage.toolResult` is
     /// immutable (`let`), we reconstruct messages that need scrubbing.
+    ///
+    /// Credentials-gated redaction: any message whose result came from a
+    /// `Redactor.isCredentialsGatedTool` tool is redacted whole. We cannot
+    /// identify the originating tool from `toolResult.content` alone, so we
+    /// look at assistant `toolCalls` — the conversation history pairs calls
+    /// with their results by ID.
+    ///
+    /// History-read redaction (April 2026 Task 3): `history_read` returns
+    /// decrypted bodies of past conversations (pulled from the workspace
+    /// Credentials vault). Those bodies live at rest only as AES-256-GCM
+    /// sealed blobs under `<workspace>/Credentials/ChatHistory/`; any
+    /// plaintext transcript we export from the current session must NOT
+    /// leak that content sideways. The same policy covers browser, host,
+    /// history diff/snapshot, and self-learn credential request tools.
     static func scrubSensitiveContent(_ conversation: Conversation) -> Conversation {
         var scrubbed = conversation
-        scrubbed.messages = conversation.messages.map { msg in
-            guard let toolResult = msg.toolResult else { return msg }
 
-            var content = toolResult.content
-            // Check for sensitive patterns and redact
-            let lowerContent = content.lowercased()
-            for pattern in sensitivePatterns {
-                if lowerContent.contains(pattern.lowercased()) {
-                    content = "[Content redacted: contains sensitive data (\(pattern))]"
-                    break
-                }
+        // First pass: build a lookup from toolCallID → tool name so we can
+        // identify credential-returning results in the second pass. The
+        // same scan catches credential calls in earlier assistant turns
+        // even when the call and the result message aren't adjacent.
+        var toolNameByCallID: [String: String] = [:]
+        for msg in conversation.messages {
+            for call in msg.toolCalls ?? [] {
+                toolNameByCallID[call.id] = call.name
             }
+        }
+
+        // Determine whether any credential-returning tool ever fired in
+        // this conversation. Use the canonical `Redactor.isCredentialsGatedTool`
+        // predicate so this stays in sync with every other persistence sink
+        // (router, ReplayStore, ConversationSearchIndex, MemoryIngestionPipeline,
+        // ContextCompactor, SkillReflector, SelfLearningCoordinator). The
+        // hardcoded list used to drift — missing browseruse_evaluate,
+        // history_diff, history_snapshot, self_learn_request_credential,
+        // host_read_window, etc.
+        let conversationTouchedCredentials: Bool = conversation.messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                Redactor.isCredentialsGatedTool(call.name) && call.name != "credentials_list"
+            }
+        }
+
+        scrubbed.messages = conversation.messages.map { msg -> AssistantMessage in
+            // Always run the canonical token scrubber on text. This catches
+            // sk-ant-…, ghp_…, AKIA…, JWTs, etc. regardless of whether the
+            // conversation explicitly touched a credentials_* tool — a user
+            // may have pasted a key by accident, or the model may have echoed
+            // one back from a web fetch.
+            var scrubbedText = Redactor.scrub(msg.text)
+
+            // Wholesale replace assistant text if (a) the conversation
+            // touched credentials AND (b) a sensitive pattern still hit after
+            // scrub. The token scrubber catches modern access-token shapes;
+            // the legacy keyword list catches PEM blocks and the
+            // "password", "Authorization: Bearer" surface that doesn't
+            // match a discrete token regex.
+            if conversationTouchedCredentials, !scrubbedText.isEmpty {
+                scrubbedText = Redactor.scrubOrRedactSensitiveText(
+                    msg.text,
+                    replacement: "[Assistant text redacted: conversation handled credentials and this reply matched a sensitive pattern]"
+                )
+            }
+
+            var scrubbedReasoning = msg.reasoningContent.map(Redactor.scrub)
+            if conversationTouchedCredentials, let reasoning = scrubbedReasoning, !reasoning.isEmpty {
+                scrubbedReasoning = Redactor.scrubOrRedactSensitiveText(
+                    msg.reasoningContent ?? "",
+                    replacement: "[Reasoning redacted: conversation handled credentials and this trace matched a sensitive pattern]"
+                )
+            }
+            let reasoningChanged = scrubbedReasoning != msg.reasoningContent
+
+            // Always scrub outbound tool-call args through the canonical
+            // Redactor. Non-gated tools keep their shape with nested tokens
+            // scrubbed; credentials-gated tools drop arguments entirely.
+            let scrubbedCalls: [ToolCall] = (msg.toolCalls ?? []).map { call in
+                ToolCall(
+                    id: call.id,
+                    name: call.name,
+                    arguments: Redactor.scrubToolCallArguments(
+                        toolName: call.name,
+                        arguments: call.arguments
+                    )
+                )
+            }
+
+            guard let toolResult = msg.toolResult else {
+                let callsChanged = !scrubbedCalls.isEmpty
+                    && zip(scrubbedCalls, msg.toolCalls ?? []).contains { $0.arguments != $1.arguments }
+                if scrubbedText != msg.text || callsChanged || reasoningChanged {
+                    return AssistantMessage(
+                        id: msg.id,
+                        role: msg.role,
+                        text: scrubbedText,
+                        toolCalls: callsChanged ? scrubbedCalls : msg.toolCalls,
+                        toolResult: msg.toolResult,
+                        timestamp: msg.timestamp,
+                        metadata: msg.metadata,
+                        reasoningContent: scrubbedReasoning,
+                        provenance: msg.provenance
+                    )
+                }
+                return msg
+            }
+
+            // Floor scrub on tool result content — catches API-key strings
+            // returned from any tool (web_fetch result, terminal output, etc.)
+            // independent of whether that tool is credentials-gated.
+            var content = Redactor.scrub(toolResult.content)
+
+            // Credentials-gated scrub — takes precedence over both pattern
+            // and length checks so short cookies/passwords cannot slip
+            // through just because they do not match a token regex.
+            if let name = toolNameByCallID[toolResult.toolCallID],
+               Redactor.isCredentialsGatedTool(name),
+               name != "credentials_list" {
+                content = "[Content redacted: \(name) tool result — credential-gated output is never exported]"
+            } else if let name = toolNameByCallID[toolResult.toolCallID],
+                      name.hasPrefix("contacts_") {
+                // Tier 2 §2.2: Contacts results are PII (names, emails,
+                // phone numbers, addresses). Redact wholesale in exports —
+                // `contacts_search`, `contacts_get`, `contacts_by_email`
+                // all return fields that belong in the user's address
+                // book, not in an exported chat transcript.
+                content = "[Content redacted: \(name) tool result — Contacts records contain PII and are never exported]"
+            } else {
+                // Check for sensitive patterns and redact
+                content = Redactor.scrubOrRedactSensitiveText(
+                    content,
+                    replacement: "[Content redacted: contains sensitive data]"
+                )
+            }
+
             // Truncate long tool results
             if content.count > maxToolResultLength {
                 content = String(content.prefix(maxToolResultLength))
                     + "\n... [truncated for export — \(toolResult.content.count) chars total]"
             }
 
-            // If nothing changed, return the original message unchanged
-            if content == toolResult.content { return msg }
+            // Tool-role messages duplicate result content in `text` for UI
+            // rendering and JSON persistence. Keep that mirror scrubbed too.
+            let finalText = msg.role == .tool ? content : scrubbedText
 
-            // Reconstruct the message with the scrubbed tool result
+            // If nothing changed, return the original message unchanged
+            let toolCallsChanged = scrubbedCalls.count == (msg.toolCalls?.count ?? 0)
+                && zip(scrubbedCalls, msg.toolCalls ?? []).contains { $0.arguments != $1.arguments }
+            if content == toolResult.content && finalText == msg.text && !toolCallsChanged && !reasoningChanged { return msg }
+
+            // Reconstruct the message with the scrubbed tool result + args.
             return AssistantMessage(
                 id: msg.id,
                 role: msg.role,
-                text: msg.text,
-                toolCalls: msg.toolCalls,
+                text: finalText,
+                toolCalls: scrubbedCalls.isEmpty ? msg.toolCalls : scrubbedCalls,
                 toolResult: ToolResultPayload(
                     toolCallID: toolResult.toolCallID,
                     content: content,
                     isError: toolResult.isError
                 ),
                 timestamp: msg.timestamp,
-                metadata: msg.metadata
+                metadata: msg.metadata,
+                reasoningContent: scrubbedReasoning,
+                provenance: msg.provenance
             )
         }
         return scrubbed
@@ -90,7 +208,7 @@ enum ConversationExporter {
 
     // MARK: - Render
 
-    static func render(_ conversation: Conversation, as format: ConversationStore.ExportFormat) throws -> Data {
+    static func render(_ conversation: Conversation, as format: ConversationStore.ExportFormat) async throws -> Data {
         let safe = scrubSensitiveContent(conversation)
         switch format {
         case .markdown:
@@ -98,7 +216,11 @@ enum ConversationExporter {
         case .json:
             return try BiscuitsStorage.makeEncoder().encode(safe)
         case .pdf:
-            return try renderPDF(safe)
+            // AppKit drawing APIs (NSImage.lockFocus, NSGraphicsContext,
+            // NSLayoutManager.drawGlyphs) must run on the main thread.
+            // ConversationStore is an actor, so callers reach here on a
+            // background cooperative thread — hop to MainActor.
+            return try await MainActor.run { try renderPDF(safe) }
         }
     }
 
@@ -175,10 +297,13 @@ enum ConversationExporter {
             glyphIndex = nextGlyph
 
             // Remove the glyphs we already drew so the next call gives us the
-            // next page. Easiest way is to swap the text storage on each pass.
-            if glyphIndex < glyphCount {
-                let remaining = NSMutableAttributedString(attributedString: attributed)
+            // next page. Build `remaining` from `textStorage` (the current,
+            // already-truncated storage) — NOT from `attributed` (the original).
+            // Using the original would reset to "after page 1" on every iteration,
+            // producing duplicate pages 2..N.
+            if glyphIndex < layoutManager.numberOfGlyphs {
                 let charRange = layoutManager.characterRange(forGlyphRange: NSRange(location: 0, length: glyphIndex), actualGlyphRange: nil)
+                let remaining = NSMutableAttributedString(attributedString: textStorage)
                 remaining.deleteCharacters(in: NSRange(location: 0, length: charRange.location + charRange.length))
                 textStorage.setAttributedString(remaining)
                 glyphIndex = 0

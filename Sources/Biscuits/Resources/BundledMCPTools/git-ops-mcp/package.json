@@ -1,0 +1,16 @@
+{
+  "name": "git-ops-mcp",
+  "version": "1.0.0",
+  "description": "Git intelligence MCP server — blame-with-churn, bisect automation, PR/branch stats, stacked-diff tooling, conflict resolver, release notes. Wraps the system git CLI with argv-safe spawn.",
+  "type": "module",
+  "bin": {
+    "git-ops-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}

@@ -187,8 +187,8 @@ final class MemoryRetrievalEngine {
         // Recency + frequency scores (timestamp-based, not position-based)
         let now = Date()
         for memory in recentResults {
-            let daysSince = now.timeIntervalSince(memory.lastAccessed) / 86400
-            let recencyScore = max(0, 1.0 - daysSince / 30.0) // Full score if accessed today, decays over 30 days
+            let daysSince = max(0, now.timeIntervalSince(memory.lastAccessed)) / 86400
+            let recencyScore = max(0, min(1.0, 1.0 - daysSince / 30.0)) // Full score if accessed today, decays over 30 days
             let frequencyBoost = min(0.2, Double(memory.accessCount) * 0.02)
             let score = recencyScore * 0.8 + frequencyBoost
 
@@ -243,7 +243,12 @@ final class MemoryRetrievalEngine {
 
         for result in sorted {
             let estimatedTokens = result.memory.content.count / 4  // Rough estimate: 4 chars per token
-            if usedTokens + estimatedTokens > budget { break }
+            // BUG FIX (HIGH): `break` aborted the entire loop on the first
+            // oversized memory, returning [] even when many smaller memories
+            // fit the budget. A single large procedural memory would silence
+            // the entire memory-retrieval system. Use `continue` to skip the
+            // oversized entry and keep trying smaller ones.
+            if usedTokens + estimatedTokens > budget { continue }
             usedTokens += estimatedTokens
             selected.append(result)
         }

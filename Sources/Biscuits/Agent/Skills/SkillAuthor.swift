@@ -94,11 +94,20 @@ final class SkillAuthor {
         let userPrompt = "Current SKILL.md:\n\(body)"
         let response = try await callLLM(system: systemPrompt, user: userPrompt)
 
-        var (newManifest, newBody) = parseAuthoredSkill(response, gap: nil)
-        // Preserve the skill ID and bump version
-        newManifest = SkillManifest(name: manifest.name, description: newManifest.description,
-                                    triggerDescription: newManifest.triggerDescription, keywords: newManifest.keywords)
-        return (newManifest, newBody)
+        let (parsedManifest, newBody) = parseAuthoredSkill(response, gap: nil)
+        // BUG FIX: Previously this recreated SkillManifest via `init`, which
+        // assigned a fresh UUID `id` (the comment claimed to preserve the ID
+        // but didn't). That orphaned the existing skill folder on every
+        // evolution iteration and broke lineage tracking in `SkillEngine`.
+        // Now: clone the original manifest (preserving id, createdAt, lineage)
+        // and overlay only the LLM-mutated content fields.
+        var preserved = manifest
+        preserved.name = manifest.name
+        preserved.description = parsedManifest.description
+        preserved.triggerDescription = parsedManifest.triggerDescription
+        preserved.keywords = parsedManifest.keywords
+        preserved.updatedAt = Date()
+        return (preserved, newBody)
     }
 
     // MARK: - Optimize Trigger Description
@@ -160,6 +169,8 @@ final class SkillAuthor {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        // SSRF: settings-derived host (LLM provider URL). See audit table in
+        // SSRFGuardedFetcher.swift.
         let (data, resp) = try await URLSession.shared.data(for: request)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw AssistantServiceError.apiError("Skill author LLM call failed")
@@ -210,12 +221,6 @@ final class SkillAuthor {
     }
 
     private func extractJSON(from text: String) -> [String: Any] {
-        var jsonString = text
-        if let start = text.range(of: "{"), let end = text.range(of: "}", options: .backwards) {
-            jsonString = String(text[start.lowerBound...end.upperBound])
-        }
-        guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        return obj
+        BiscuitsGuard.safeJSONExtract(from: text)
     }
 }

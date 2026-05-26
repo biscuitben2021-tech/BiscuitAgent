@@ -1,0 +1,16 @@
+{
+  "name": "api-contract-mcp",
+  "version": "1.0.0",
+  "description": "API contract MCP server — OpenAPI-driven request/response validation, schema diff, mock server, replay harness, saved-request library. Pure Node stdlib, JSON Schema validator vendored inline.",
+  "type": "module",
+  "bin": {
+    "api-contract-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}

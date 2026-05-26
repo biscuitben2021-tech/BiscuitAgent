@@ -152,6 +152,10 @@ final class IDEEditorState: ObservableObject {
         let lines = tab.lines
         let start = max((startLine ?? 1) - 1, 0)
         let end = min(endLine ?? lines.count, lines.count)
+        // BUG FIX (CRITICAL): agent-controlled start_line/end_line can produce
+        // start > end (e.g. start_line=100 end_line=50, or negative endLine).
+        // Swift's half-open range start..<end traps when start > end.
+        guard start <= end else { return ("", tab) }
         let numbered = lines[start..<end].enumerated().map { offset, line in
             let lineNum = start + offset + 1
             let marker = lineNum == tab.cursorLine ? " > " : "   "

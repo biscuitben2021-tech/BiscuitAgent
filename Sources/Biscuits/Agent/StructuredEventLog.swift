@@ -21,6 +21,19 @@ enum AgentEventType: String, Codable, DatabaseValueConvertible {
     /// input/output tokens plus prompt-cache creation/read counts so the
     /// audit panel can show cache hit rate.
     case apiCall
+    /// Phase 2 (Agent Auto): a per-task cap (max tool calls, max runtime,
+    /// max external fetches, etc.) tripped and the next call requiring that
+    /// resource was demoted to `.requireApproval`. The metadata key `cap`
+    /// carries the cap name (e.g. `tool_calls`, `runtime`, `model_cost`).
+    case agentAutoCapHit
+    /// Phase 2 (Agent Auto): the prompt-injection scanner flagged content
+    /// returned by a fetch tool while running at Level 3. Metadata carries
+    /// the tool name, the matched pattern names, and the risk level.
+    case promptInjectionWarning
+    /// Phase 2 (Agent Auto): a task control action (pause / resume / cancel
+    /// / kill / rerun / rollback) was issued for an autonomous task.
+    /// Metadata carries `action` and `task_id`.
+    case taskControl
 }
 
 /// Log levels matching the design spec (07-infrastructure.md).
@@ -95,6 +108,20 @@ struct AgentEvent: Identifiable, Codable, Equatable, FetchableRecord, Persistabl
 /// Persists and queries agent events. Thread-safe via GRDB's connection pool.
 /// `@unchecked Sendable` because the embedded Combine subject is internally synchronized
 /// but isn't itself `Sendable`-conforming.
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - `db: AgentDatabase` is `let`-bound and `AgentDatabase.dbPool` is
+//    GRDB's `DatabasePool` which is internally thread-safe.
+//  - `eventPublisher: PassthroughSubject<AgentEvent, Never>` is
+//    `let`-bound. `PassthroughSubject.send(_:)` is documented as
+//    thread-safe (Combine subjects use internal synchronization to
+//    serialize value delivery).
+// All mutation goes through GRDB's `DatabasePool` and Combine's
+// internally-synchronized `PassthroughSubject`.
+// Conversion to `actor` was considered but rejected: every caller
+// (UI panels, the SLL coordinator, AssistantService, the gateway
+// adapters) would need to await every `log` and `query` call. The
+// downstream surface is too wide for the marginal correctness gain.
 final class AgentEventStore: @unchecked Sendable {
     private let db: AgentDatabase
 
@@ -149,11 +176,14 @@ final class AgentEventStore: @unchecked Sendable {
         log(event)
     }
 
-    /// Query events by type and/or date range.
+    /// Query events by type, level, date range, and/or conversation. The
+    /// `conversationID` filter is used by the per-conversation audit timeline
+    /// so the panel doesn't load the full event store and discard most rows.
     func query(
         type: AgentEventType? = nil,
         level: EventLogLevel? = nil,
         since: Date? = nil,
+        conversationID: String? = nil,
         limit: Int = 100
     ) -> [AgentEvent] {
         do {
@@ -162,6 +192,7 @@ final class AgentEventStore: @unchecked Sendable {
                 if let type { query = query.filter(Column("type") == type.rawValue) }
                 if let level { query = query.filter(Column("level") == level.rawValue) }
                 if let since { query = query.filter(Column("timestamp") >= since) }
+                if let conversationID { query = query.filter(Column("conversationID") == conversationID) }
                 return try query
                     .order(Column("timestamp").desc)
                     .limit(limit)

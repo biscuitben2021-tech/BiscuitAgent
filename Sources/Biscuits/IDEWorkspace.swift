@@ -112,22 +112,30 @@ final class IDEWorkspace {
     func detectTestCommand() async -> DetectedTestCommand? {
         guard let root = rootPath else { return nil }
 
+        // rootPath comes from `ide_workspace_open` (agent-controlled); a path
+        // containing a single quote would break out of the quoted shell context.
+        // Same injection class as fix #100 in IDESearchEngine. Every interpolation
+        // of `root` below goes through POSIX shell-quoting. The marker literals
+        // are hard-coded constants so they don't need quoting themselves.
+        let quotedRoot = Self.shellQuote(root)
+
         // (markerFile, command, flavour) tuples in priority order. The first
         // marker that exists wins.
         let probes: [(marker: String, command: String, flavour: DetectedTestCommand.Flavour)] = [
-            ("Package.swift",   "cd '\(root)' && swift test 2>&1",                                           .swift),
-            ("Cargo.toml",      "cd '\(root)' && cargo test --quiet 2>&1",                                   .cargo),
-            ("go.mod",          "cd '\(root)' && go test ./... 2>&1",                                        .go),
-            ("pyproject.toml",  "cd '\(root)' && pytest -q --tb=no 2>&1",                                    .pytest),
-            ("pytest.ini",      "cd '\(root)' && pytest -q --tb=no 2>&1",                                    .pytest),
-            ("setup.py",        "cd '\(root)' && pytest -q --tb=no 2>&1",                                    .pytest),
-            ("package.json",    "cd '\(root)' && npm test --silent 2>&1",                                    .node),
-            ("Gemfile",         "cd '\(root)' && bundle exec rspec --format progress 2>&1",                  .ruby)
+            ("Package.swift",   "cd \(quotedRoot) && swift test 2>&1",                                           .swift),
+            ("Cargo.toml",      "cd \(quotedRoot) && cargo test --quiet 2>&1",                                   .cargo),
+            ("go.mod",          "cd \(quotedRoot) && go test ./... 2>&1",                                        .go),
+            ("pyproject.toml",  "cd \(quotedRoot) && pytest -q --tb=no 2>&1",                                    .pytest),
+            ("pytest.ini",      "cd \(quotedRoot) && pytest -q --tb=no 2>&1",                                    .pytest),
+            ("setup.py",        "cd \(quotedRoot) && pytest -q --tb=no 2>&1",                                    .pytest),
+            ("package.json",    "cd \(quotedRoot) && npm test --silent 2>&1",                                    .node),
+            ("Gemfile",         "cd \(quotedRoot) && bundle exec rspec --format progress 2>&1",                  .ruby)
         ]
 
         for probe in probes {
+            let quotedMarkerPath = Self.shellQuote("\(root)/\(probe.marker)")
             let check = await bridge.exec(
-                "test -f '\(root)/\(probe.marker)' && echo YES || echo NO",
+                "test -f \(quotedMarkerPath) && echo YES || echo NO",
                 timeout: 5
             )
             if check.stdout.contains("YES") {
@@ -139,5 +147,13 @@ final class IDEWorkspace {
             }
         }
         return nil
+    }
+
+    /// POSIX single-quote shell escape. Wraps the value in single quotes and
+    /// escapes any embedded single quote as `'\''`. Same construction used
+    /// across every prior shell-injection fix in this codebase (#26, #58,
+    /// #87, #88, #100).
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

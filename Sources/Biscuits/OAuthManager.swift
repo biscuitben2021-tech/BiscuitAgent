@@ -98,7 +98,10 @@ private struct PKCEChallenge {
 
     init() {
         var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        // If SecRandomCopyBytes fails, `bytes` is all-zeros — the PKCE
+        // verifier would be predictable. Crash rather than proceed.
+        precondition(status == errSecSuccess, "SecRandomCopyBytes failed with status \(status)")
         self.verifier = Data(bytes).base64URLEncoded
         let hash = SHA256.hash(data: Data(verifier.utf8))
         self.challenge = Data(hash).base64URLEncoded
@@ -123,7 +126,10 @@ final class OAuthManager: ObservableObject {
     @Published private(set) var tokens: [OAuthProvider: OAuthToken] = [:]
 
     private let session: URLSession
-    private let keychain: KeychainHelper
+    /// Workspace-scoped credential vault. Replaces the Keychain-backed
+    /// storage that earlier versions used — OAuth bearer tokens now live
+    /// in `<workspace>/Credentials/oauth_tokens.enc`.
+    private let credentials: CredentialStore
     private var pendingPKCE: PKCEChallenge?
     private var pendingState: String?
     private var pendingProvider: OAuthProvider?
@@ -133,9 +139,9 @@ final class OAuthManager: ObservableObject {
     /// over the environment variable and compiled-in default.
     weak var settingsStore: BiscuitsSettingsStore?
 
-    init(session: URLSession = .shared, keychain: KeychainHelper = .shared) {
+    init(session: URLSession = .shared, credentials: CredentialStore = .shared) {
         self.session = session
-        self.keychain = keychain
+        self.credentials = credentials
         loadTokens()
     }
 
@@ -207,13 +213,38 @@ final class OAuthManager: ObservableObject {
             throw OAuthError.invalidState
         }
 
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
+        // Defense-in-depth: confirm the incoming URL actually matches the
+        // provider's registered redirect. Without this, any URL (from an
+        // unrelated app-registered scheme handler, a rogue MCP plugin that
+        // can call `open(url:)`, etc.) whose `state` we happen to recognise
+        // would be accepted. PKCE still protects the code→token exchange,
+        // but state-confusion between providers or replay across runs is
+        // cheap to close here.
+        let expectedScheme = provider.redirectScheme.lowercased()
+        guard url.scheme?.lowercased() == expectedScheme,
+              (url.host ?? "").lowercased() == "oauth",
+              url.path == "/callback" || url.path == "" || url.path == "/" else {
+            throw OAuthError.invalidState
+        }
+
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw OAuthError.tokenExchangeFailed("Malformed callback URL")
+        }
+        // Check for OAuth error response before looking for code/state.
+        if let error = components.queryItems?.first(where: { $0.name == "error" })?.value {
+            let desc = components.queryItems?.first(where: { $0.name == "error_description" })?.value ?? ""
+            throw OAuthError.tokenExchangeFailed("Provider returned error: \(error) \(desc)")
+        }
+        guard let code = components.queryItems?.first(where: { $0.name == "code" })?.value,
               let state = components.queryItems?.first(where: { $0.name == "state" })?.value else {
             throw OAuthError.tokenExchangeFailed("Missing code or state in callback")
         }
 
-        guard state == expectedState else { throw OAuthError.invalidState }
+        // Constant-time compare to prevent timing side-channel on the
+        // CSRF token. `==` leaks token length and prefix via early exit.
+        guard CryptoUtilities.constantTimeEquals(
+            Array(state.utf8), Array(expectedState.utf8)
+        ) else { throw OAuthError.invalidState }
 
         let clientID = try resolveClientID(for: provider, googleClientID: googleClientID)
 
@@ -264,7 +295,7 @@ final class OAuthManager: ObservableObject {
     /// Log out from a provider.
     func logout(provider: OAuthProvider) {
         tokens.removeValue(forKey: provider)
-        keychain.delete(key: "oauth_token_\(provider.rawValue)")
+        credentials.delete(key: "oauth_token_\(provider.rawValue)")
     }
 
     // MARK: - Token Exchange
@@ -315,7 +346,15 @@ final class OAuthManager: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
-        let bodyString = body.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.value)" }
+        // `application/x-www-form-urlencoded` is NOT the same as a URL query
+        // string: inside form-urlencoded, `+` decodes to a literal space, and
+        // `&`/`=` are field separators. `.urlQueryAllowed` preserves all three
+        // unencoded, so a refresh token, auth code, or client ID containing
+        // any of them would be silently mangled by the token endpoint (values
+        // with `+` become corrupted, values with `&` or `=` inject bogus
+        // fields). Use a strict allowlist of unreserved characters per
+        // RFC 3986 §2.3 so every non-alphanumeric byte is percent-encoded.
+        let bodyString = body.map { "\(Self.formEncode($0.key))=\(Self.formEncode($0.value))" }
             .joined(separator: "&")
         request.httpBody = bodyString.data(using: .utf8)
         request.timeoutInterval = 30
@@ -326,6 +365,17 @@ final class OAuthManager: ObservableObject {
             throw OAuthError.tokenExchangeFailed("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0): \(String(errorBody.prefix(300)))")
         }
         return data
+    }
+
+    /// Percent-encode a string for `application/x-www-form-urlencoded` using
+    /// the RFC 3986 unreserved set (A-Z a-z 0-9 `-` `_` `.` `~`). Every other
+    /// byte, including `+`, `=`, `&`, `/`, `?`, `#`, `%`, and whitespace, is
+    /// encoded as `%XX` so the server's form parser receives exactly the
+    /// bytes we intended.
+    private static func formEncode(_ s: String) -> String {
+        var allowed = CharacterSet()
+        allowed.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
     private func parseTokenResponse(_ data: Data, provider: OAuthProvider) throws -> OAuthToken {
@@ -345,16 +395,16 @@ final class OAuthManager: ObservableObject {
         )
     }
 
-    // MARK: - Persistence (Keychain)
+    // MARK: - Persistence (workspace Credentials vault)
 
     private func saveToken(_ token: OAuthToken, for provider: OAuthProvider) {
         guard let data = try? JSONEncoder().encode(token) else { return }
-        keychain.save(key: "oauth_token_\(provider.rawValue)", data: data)
+        credentials.save(key: "oauth_token_\(provider.rawValue)", data: data)
     }
 
     private func loadTokens() {
         for provider in OAuthProvider.allCases {
-            if let data = keychain.load(key: "oauth_token_\(provider.rawValue)"),
+            if let data = credentials.load(key: "oauth_token_\(provider.rawValue)"),
                let token = try? JSONDecoder().decode(OAuthToken.self, from: data) {
                 tokens[provider] = token
             }

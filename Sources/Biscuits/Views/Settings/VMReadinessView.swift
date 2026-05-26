@@ -1,13 +1,16 @@
 import SwiftUI
 
 /// VM readiness manager panel. Shows image presence, disk status, boot logs,
-/// shared folder status, and provides restart/rebuild controls.
+/// shared folder status, and provides restart/rebuild/reset controls.
 struct VMReadinessView: View {
     @ObservedObject var vmState: VMState
+    @EnvironmentObject var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
 
     @State private var bootLogs: [String] = []
     @State private var isRebooting = false
+    @State private var isResetting = false
+    @State private var showResetConfirmation = false
     @State private var diskInfo = DiskInfo()
 
     struct DiskInfo {
@@ -69,6 +72,14 @@ struct VMReadinessView: View {
         }
         .frame(width: 500, height: 520)
         .task { refreshDiskInfo() }
+        .alert("Reset Agent Environment?", isPresented: $showResetConfirmation) {
+            Button("Cancel", role: .cancel) { }
+            Button("Reset", role: .destructive) {
+                performReset()
+            }
+        } message: {
+            Text("This will factory-reset the Linux VM. All installed packages and in-VM files (except /workspace) will be lost. Files in your workspace folder are safe.")
+        }
     }
 
     // MARK: - Status Section
@@ -269,7 +280,21 @@ struct VMReadinessView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(isRebooting || vmState.linuxBridge == nil)
+                .disabled(isRebooting || isResetting || vmState.linuxBridge == nil)
+
+                Button(action: { showResetConfirmation = true }) {
+                    HStack(spacing: 4) {
+                        if isResetting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.counterclockwise.circle")
+                        }
+                        Text("Reset Environment")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .disabled(isResetting || isRebooting || vmState.linuxVM == nil)
 
                 Spacer()
 
@@ -293,13 +318,45 @@ struct VMReadinessView: View {
     private func restartVM() {
         guard let bridge = vmState.linuxBridge else { return }
         isRebooting = true
-        Task {
-            // Run reboot command through the bridge
+        // BUG FIX: hop to MainActor for @State mutation + refreshDiskInfo,
+        // which touches FileManager and should also run on the main actor.
+        Task { @MainActor in
+            // BUG FIX (BH1 audit): same defer hardening as performReset() —
+            // guarantee `isRebooting` clears even if a future throw is
+            // introduced or the Task is cancelled mid-sleep. Previously a
+            // future-introduced `try` inside this Task could skip the manual
+            // reset and permanently disable the Restart button.
+            defer {
+                isRebooting = false
+                refreshDiskInfo()
+            }
             _ = await bridge.exec("reboot")
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             try? await bridge.ensureRunning()
-            isRebooting = false
-            refreshDiskInfo()
+        }
+    }
+
+    private func performReset() {
+        isResetting = true
+        Task { @MainActor in
+            // BUG FIX (BH1 audit): guarantee `isResetting` is cleared even if
+            // any path inside this Task throws or the Task is cancelled
+            // mid-flight. Previously the manual `isResetting = false` lived
+            // after the do/catch — safe in the happy + caught-throw paths but
+            // not robust under future refactor (e.g. if a `try` is added
+            // outside the catch). `defer` survives Task cancellation too,
+            // so a stuck `true` cannot permanently disable the Reset button.
+            defer {
+                isResetting = false
+                refreshDiskInfo()
+            }
+            do {
+                try await coordinator.resetAgentEnvironment()
+            } catch {
+                BiscuitsLog.vm.error(
+                    "VMReadinessView: reset failed: \(error.localizedDescription, privacy: .public)"
+                )
+            }
         }
     }
 

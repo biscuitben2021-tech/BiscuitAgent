@@ -1,0 +1,21 @@
+{
+  "name": "browser-automation-mcp",
+  "version": "1.0.0",
+  "description": "Production browser automation MCP server — Playwright-backed, stealth-capable, deterministic.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "browser-automation-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "playwright": "^1.47.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

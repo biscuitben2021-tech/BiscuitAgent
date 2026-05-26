@@ -4,14 +4,16 @@ import PackageDescription
 let package = Package(
     name: "Biscuits",
     platforms: [.macOS(.v13)],
+    products: [
+        .executable(name: "Biscuits", targets: ["Biscuits"]),
+    ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift", from: "7.0.0"),
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.0"),
+        .package(url: "https://github.com/weichsel/ZIPFoundation.git", from: "0.9.19"),
+        .package(url: "https://github.com/jpsim/Yams.git", from: "5.0.0"),
     ],
     targets: [
-        // Pure schema + JSON loaders for the agent eval harness. Has no
-        // dependencies on Biscuits internals so it can be linked from anywhere
-        // (the in-process runner inside Biscuits, future remote graders, etc.).
         .target(
             name: "BiscuitsEvals",
             path: "Sources/BiscuitsEvals"
@@ -21,14 +23,15 @@ let package = Package(
             dependencies: [
                 .product(name: "GRDB", package: "GRDB.swift"),
                 .product(name: "WhisperKit", package: "WhisperKit"),
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+                .product(name: "Yams", package: "Yams"),
                 "BiscuitsEvals",
             ],
             path: "Sources/Biscuits",
-            exclude: [
-                "ARCHITECTURE.md",
-            ],
             resources: [
                 .copy("Evals/BundledCases"),
+                .copy("Resources/BundledSkills"),
+                .copy("Resources/BundledMCPTools"),
             ],
             swiftSettings: [.enableExperimentalFeature("StrictConcurrency=minimal")]
         ),
@@ -36,6 +39,6 @@ let package = Package(
             name: "BiscuitsTests",
             dependencies: ["Biscuits"],
             path: "Tests/BiscuitsTests"
-        )
+        ),
     ]
 )

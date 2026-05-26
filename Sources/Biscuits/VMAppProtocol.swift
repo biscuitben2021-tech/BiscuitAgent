@@ -43,6 +43,14 @@ enum VMAppRegistry {
             defaultWindowSize: VMWindowFrame(x: 80, y: 50, width: 700, height: 480)
         ),
         VMAppDescriptor(
+            id: "browseruse",
+            name: "Browser (Use)",
+            systemImage: "globe.badge.chevron.backward",
+            colorHex: "#0EA5E9",
+            category: .productivity,
+            defaultWindowSize: VMWindowFrame(x: 90, y: 50, width: 720, height: 500)
+        ),
+        VMAppDescriptor(
             id: "notes",
             name: "Notes",
             systemImage: "doc.text.fill",
@@ -156,4 +164,5 @@ enum MCPToolHelper {
     static func stringProp(_ desc: String) -> [String: Any] { ["type": "string", "description": desc] }
     static func intProp(_ desc: String) -> [String: Any] { ["type": "integer", "description": desc] }
     static func boolProp(_ desc: String) -> [String: Any] { ["type": "boolean", "description": desc] }
+    static func numberProp(_ desc: String) -> [String: Any] { ["type": "number", "description": desc] }
 }

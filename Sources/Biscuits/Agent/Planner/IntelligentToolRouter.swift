@@ -5,7 +5,26 @@ import Foundation
 // description relevance (0.4), entity match (0.2), context match (0.2), historical success (0.2).
 // Replaces simple string-match routing with multi-factor scoring.
 
-final class IntelligentToolRouter {
+// MARK: - Concurrency
+//
+// `IntelligentToolRouter` is callable from both the main actor (the planner,
+// SystemPromptBuilder, IntelligenceBootstrap) and from background async tasks
+// (`SelfHealingExecutor.executeWithHealing` → `findAlternativeTool` →
+// `route(message:)`). The mutable state is:
+//
+//   - `toolDescriptions: [String: ToolRouteEntry]` — written by
+//     `registerTool` and `syncFromToolRouter`, read by `route`, `bestTool`,
+//     `toolSummaries`. Guarded by `stateLock`.
+//   - `codebaseIndexer: CodebaseIndexer?` — set once by IntelligenceBootstrap
+//     on the main actor; read by `codebaseContext` on the main actor only
+//     (the method is `@MainActor`). No additional sync needed.
+//   - `weights: Weights` — public mutable to allow runtime tuning, but in
+//     practice set once during construction. Guarded by `stateLock`.
+//
+// `stateLock` is an `NSLock`: each accessor enters via `lock()` / `defer { unlock() }`
+// and copies the value out before doing scoring work, so the lock is never
+// held across LLM calls or vector-store calls.
+final class IntelligentToolRouter: @unchecked Sendable {
     private let toolRouter: AssistantToolRouter
     private let memoryGraph: MemoryGraphStore?
     private let eventStore: AgentEventStore?
@@ -18,7 +37,12 @@ final class IntelligentToolRouter {
     var codebaseIndexer: CodebaseIndexer?
 
     /// Registry of tool descriptions for scoring.
+    /// BUG FIX: guarded by `stateLock` — was previously a plain dictionary
+    /// mutated from MainActor (`syncFromToolRouter`) and read from background
+    /// async tasks (`SelfHealingExecutor` calls `route(message:)` off-actor).
+    /// Concurrent dictionary access could tear or trap.
     private var toolDescriptions: [String: ToolRouteEntry] = [:]
+    private let stateLock = NSLock()
 
     /// Scoring weights (from task-planner.md).
     struct Weights {
@@ -27,7 +51,11 @@ final class IntelligentToolRouter {
         var contextMatch: Double = 0.2
         var historicalSuccess: Double = 0.2
     }
-    var weights = Weights()
+    private var _weights = Weights()
+    var weights: Weights {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _weights }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _weights = newValue }
+    }
 
     init(toolRouter: AssistantToolRouter, memoryGraph: MemoryGraphStore? = nil,
          eventStore: AgentEventStore? = nil, vectorStore: MemoryVectorStore? = nil) {
@@ -41,6 +69,8 @@ final class IntelligentToolRouter {
 
     /// Register a tool's routing metadata.
     func registerTool(_ entry: ToolRouteEntry) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         toolDescriptions[entry.name] = entry
     }
 
@@ -48,17 +78,29 @@ final class IntelligentToolRouter {
     @MainActor
     func syncFromToolRouter() {
         let names = toolRouter.allToolNames()
-        for name in names {
-            if toolDescriptions[name] == nil {
-                // Create a basic entry from the tool name
-                toolDescriptions[name] = ToolRouteEntry(
-                    name: name,
-                    description: name.replacingOccurrences(of: "_", with: " "),
-                    keywords: extractKeywords(from: name),
-                    entityTypes: inferEntityTypes(for: name),
-                    isSkill: false
-                )
-            }
+        // BUG FIX: snapshot the existing keys under the lock, then build new
+        // entries outside the lock (extractKeywords/inferEntityTypes are pure),
+        // then take the lock again to install. Holding the lock across the
+        // build keeps it short.
+        stateLock.lock()
+        let existing = Set(toolDescriptions.keys)
+        stateLock.unlock()
+
+        var fresh: [String: ToolRouteEntry] = [:]
+        for name in names where !existing.contains(name) {
+            fresh[name] = ToolRouteEntry(
+                name: name,
+                description: name.replacingOccurrences(of: "_", with: " "),
+                keywords: extractKeywords(from: name),
+                entityTypes: inferEntityTypes(for: name),
+                isSkill: false
+            )
+        }
+        guard !fresh.isEmpty else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        for (k, v) in fresh where toolDescriptions[k] == nil {
+            toolDescriptions[k] = v
         }
     }
 
@@ -69,19 +111,27 @@ final class IntelligentToolRouter {
         let messageWords = Set(message.lowercased().split(separator: " ").map(String.init))
         let messageKeywords = extractKeywords(from: message)
 
+        // BUG FIX: snapshot the registry under the lock so scoring runs on a
+        // stable copy. The previous code iterated the live dictionary while
+        // `registerTool` / `syncFromToolRouter` could mutate it concurrently.
+        stateLock.lock()
+        let snapshot = toolDescriptions
+        let currentWeights = _weights
+        stateLock.unlock()
+
         var candidates: [RouteCandidate] = []
 
-        for (_, entry) in toolDescriptions {
+        for (_, entry) in snapshot {
             let descScore = scoreDescriptionRelevance(entry: entry, messageKeywords: messageKeywords, messageWords: messageWords)
             let entityScore = scoreEntityMatch(entry: entry, message: message)
             let contextScore = scoreContextMatch(entry: entry, message: message)
             let historyScore = scoreHistoricalSuccess(toolName: entry.name)
 
             let composite =
-                descScore * weights.descriptionRelevance +
-                entityScore * weights.entityMatch +
-                contextScore * weights.contextMatch +
-                historyScore * weights.historicalSuccess
+                descScore * currentWeights.descriptionRelevance +
+                entityScore * currentWeights.entityMatch +
+                contextScore * currentWeights.contextMatch +
+                historyScore * currentWeights.historicalSuccess
 
             if composite > 0.05 {
                 candidates.append(RouteCandidate(
@@ -154,7 +204,11 @@ final class IntelligentToolRouter {
 
     /// Get tool summaries for the task planner.
     func toolSummaries() -> [ToolSummary] {
-        toolDescriptions.values.map { entry in
+        // BUG FIX: snapshot under the lock — see registry comment above.
+        stateLock.lock()
+        let snapshot = toolDescriptions
+        stateLock.unlock()
+        return snapshot.values.map { entry in
             ToolSummary(
                 name: entry.name,
                 description: entry.description,
@@ -230,8 +284,17 @@ final class IntelligentToolRouter {
         if recentToolNames.contains(entry.name) { return 0.8 }
 
         // Check if tools in the same app were recently used
+        // BUG FIX (MED-14): the previous code matched on `hasPrefix(appPrefix)`
+        // alone, which conflated unrelated tool families that happened to
+        // share a short prefix — e.g. `file_search` (prefix "file") would
+        // boost both `file_*` AND `files_*` tools. Match on the prefix PLUS
+        // an underscore so only exact `<family>_*` matches count.
         let appPrefix = entry.name.split(separator: "_").first.map(String.init) ?? ""
-        if recentToolNames.contains(where: { $0.hasPrefix(appPrefix) }) { return 0.5 }
+        let prefixWithSeparator = appPrefix.isEmpty ? "" : "\(appPrefix)_"
+        if !prefixWithSeparator.isEmpty,
+           recentToolNames.contains(where: { $0.hasPrefix(prefixWithSeparator) }) {
+            return 0.5
+        }
 
         return 0.3
     }
@@ -295,7 +358,15 @@ final class IntelligentToolRouter {
             dot += a[i] * b[i]; nA += a[i] * a[i]; nB += b[i] * b[i]
         }
         let denom = sqrt(nA) * sqrt(nB)
-        return denom > 0 ? dot / denom : 0
+        guard denom > 0 else { return 0 }
+        let sim = dot / denom
+        // BUG FIX (MED-13): NaN inputs propagate through the dot product /
+        // norms and the ratio becomes NaN; the result then enters
+        // resolveAmbiguity's sort, where NaN comparisons break strict-weak-
+        // ordering. Coerce non-finite values to 0 so the sort sees only
+        // well-ordered floats. Same fix as MemoryVectorStore.cosineSimilarity.
+        guard sim.isFinite else { return 0 }
+        return sim
     }
 }
 

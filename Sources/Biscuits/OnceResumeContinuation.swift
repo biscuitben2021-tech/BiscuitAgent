@@ -24,6 +24,14 @@ import Foundation
 /// **Thread safety:** The internal `NSLock` serializes access to the stored
 /// continuation. After the first resume (success or failure), subsequent calls
 /// are no-ops.
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - The single mutable field `cont: CheckedContinuation<Void, Error>?`
+//    is read and nilled inside `lock`-guarded blocks in every entry
+//    point (`resume()`, `resume(throwing:)`, `deinit`).
+//  - The continuation is a one-shot resource — once nilled, every
+//    subsequent call short-circuits.
+// All mutation is gated through the private `lock: NSLock`.
 final class OnceResumeContinuation: @unchecked Sendable {
     private let lock = NSLock()
     private var cont: CheckedContinuation<Void, Error>?

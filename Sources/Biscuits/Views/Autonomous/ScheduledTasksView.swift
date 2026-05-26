@@ -58,7 +58,9 @@ struct ScheduledTasksView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { task in
-            Text("Are you sure you want to delete '\(task.name)'? This cannot be undone.")
+            // BUG FIX: cap task name interpolation — user-supplied and
+            // could be arbitrarily long.
+            Text("Are you sure you want to delete '\(String(task.name.prefix(128)))'? This cannot be undone.")
         }
     }
 
@@ -153,7 +155,10 @@ struct ScheduledTasksView: View {
             }
 
             // Prompt preview
-            Text(task.prompt)
+            // BUG FIX: cap user-supplied prompt rendering to defend
+            // against TextKit measuring a long task prompt even when
+            // lineLimit(2) clips display. the project guardrails anti-pattern #5.
+            Text(String(task.prompt.prefix(2048)))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(2)
@@ -514,8 +519,29 @@ struct CreateScheduledTaskSheet: View {
             validationError = "Invalid schedule configuration"
             return
         }
-
-        let costCap = Double(maxCost)
+        // BUG FIX: guard one-time tasks against the user sitting on the
+        // sheet long enough for the chosen Date to drift into the past.
+        // The DatePicker enforces a lower bound at mount time but does not
+        // re-validate at submit time. A task scheduled in the past either
+        // fires immediately (surprising) or silently never runs.
+        if case .once = scheduleType, onceDatePicker <= Date() {
+            validationError = "One-time tasks must be scheduled in the future"
+            return
+        }
+        // BUG FIX: validate cost cap parses cleanly when non-empty.
+        // Previously `Double("garbage")` returned nil and silently created
+        // a task with no cap, contradicting the user's intent.
+        let trimmedMaxCost = maxCost.trimmingCharacters(in: .whitespaces)
+        let costCap: Double?
+        if trimmedMaxCost.isEmpty {
+            costCap = nil
+        } else {
+            guard let parsed = Double(trimmedMaxCost), parsed > 0 else {
+                validationError = "Max cost must be a positive number or empty for no limit"
+                return
+            }
+            costCap = parsed
+        }
 
         scheduler.create(
             name: trimmedName,

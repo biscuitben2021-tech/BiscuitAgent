@@ -75,31 +75,15 @@ final class VMHistoryApp: VMApp, ObservableObject {
     // MARK: - Revert
 
     func revertFile(to snapshot: EditSnapshot, useBefore: Bool) async throws {
-        let content: String
-        if useBefore {
-            guard let c = snapshot.contentBefore else { throw RevertError.noContent }
-            content = c
-        } else {
-            guard let c = snapshot.contentAfter else { throw RevertError.noContent }
-            content = c
-        }
-        let currentContent = try? await bridge.readFile(snapshot.filePath)
-        try await bridge.writeFile(snapshot.filePath, content: content)
-        // Record the revert itself as a snapshot
-        let seq = snapshotStore.nextSequenceNum()
-        let revertSnap = EditSnapshot(
-            filePath: snapshot.filePath,
-            operation: "revert",
+        try await EditSnapshotReverter.restore(
+            snapshot,
+            to: useBefore ? .before : .after,
+            bridge: bridge,
+            store: snapshotStore,
+            vmState: vmState,
             toolName: "history_revert",
-            appID: "history",
-            contentBefore: currentContent,
-            contentAfter: content,
-            metadata: ["revertedToSnapshot": snapshot.id, "revertedTo": useBefore ? "before" : "after"],
-            sequenceNum: seq
+            appID: "history"
         )
-        snapshotStore.record(revertSnap)
-        vmState.logActivity(.fileModified, appID: "history", title: "Reverted \(snapshot.fileName)")
-        vmState.refreshFileTree()
         refresh()
     }
 

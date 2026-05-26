@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - TrainingDataMiner
 //
@@ -178,12 +181,16 @@ final class TrainingDataMiner: ObservableObject {
             }
         }
 
-        let snapshot = TurnSnapshot(
+        let rawSnapshot = TurnSnapshot(
             systemPrompt: systemPrompt,
             userMessage: lastUser.text,
             assistantText: lastAssistant.text,
             toolCalls: aggregatedToolCalls
         )
+        // BUG FIX: pass through credentials-gated assistant-text redaction
+        // before the snapshot is buffered so the in-memory pendingByConversation
+        // never holds the unredacted echo either.
+        let snapshot = sanitizedSnapshot(for: rawSnapshot, conversation: conversation)
         return PendingTurn(
             conversationID: conversation.id,
             userMessageID: lastUser.id,
@@ -202,7 +209,75 @@ final class TrainingDataMiner: ObservableObject {
         if turn.critiqueScore < 8.0 { return false }
         if turn.snapshot.assistantText.trimmedBiscuitsValue.isEmpty { return false }
         if turn.snapshot.userMessage.trimmedBiscuitsValue.isEmpty { return false }
+        // BUG FIX: any turn whose tool calls touched a credentials-gated tool
+        // is dropped wholesale. Training-data JSONL persists indefinitely in
+        // Application Support and ships out via `makeExportArchive`; mirroring
+        // the redact-and-keep approach used by `ChatAutoSaver` /
+        // `MemoryIngestionPipeline` would still leak the assistant's surrounding
+        // prose (which can echo the secret). The OpenAI fine-tuning format also
+        // serializes `tool_calls.function.arguments` verbatim, which for
+        // credentials_write would carry the plaintext value. Defense-in-depth:
+        // drop the entire turn. Per the project guardrails security posture, this miner
+        // belongs in the persistent-leak-channel set alongside ReplayStore /
+        // export / FTS5 / Memory / SLL.
+        if turn.snapshot.toolCalls.contains(where: { AssistantToolRouter.isCredentialsGatedTool($0.name) }) {
+            return false
+        }
         return true
+    }
+
+    // MARK: - Credentials-gated text redaction
+
+    private static let assistantRedactedPlaceholder = "[REDACTED — assistant text echoed after credentials-gated tool call]"
+
+    /// Build a sanitized snapshot copy: when any tool call in the conversation
+    /// is credentials-gated AND the assistant text matches a sensitive pattern,
+    /// swap the assistant text for the redacted placeholder. The tool-call
+    /// drop in `meetsQualityBar` already excludes turns that fire the gated
+    /// tools directly — this catches the parallel case where the gated call
+    /// fired earlier in the conversation and the assistant later prose echoes
+    /// the decrypted value.
+    private func sanitizedSnapshot(
+        for snapshot: TurnSnapshot,
+        conversation: Conversation
+    ) -> TurnSnapshot {
+        let conversationTouchedCredentials = conversation.messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                AssistantToolRouter.isCredentialsGatedTool(call.name)
+            }
+        }
+
+        let assistantText = conversationTouchedCredentials
+            ? Redactor.scrubOrRedactSensitiveText(
+                snapshot.assistantText,
+                replacement: Self.assistantRedactedPlaceholder
+            )
+            : Redactor.scrubSensitiveLines(
+                snapshot.assistantText,
+                replacement: "[REDACTED — possible secret in training assistant message]"
+            )
+
+        return TurnSnapshot(
+            systemPrompt: Redactor.scrubSensitiveLines(
+                snapshot.systemPrompt,
+                replacement: "[REDACTED — possible secret in training system prompt]"
+            ),
+            userMessage: Redactor.scrubSensitiveLines(
+                snapshot.userMessage,
+                replacement: "[REDACTED — possible secret in training user message]"
+            ),
+            assistantText: assistantText,
+            toolCalls: snapshot.toolCalls.map { call in
+                ToolCall(
+                    id: call.id,
+                    name: call.name,
+                    arguments: Redactor.scrubToolCallArguments(
+                        toolName: call.name,
+                        arguments: call.arguments
+                    )
+                )
+            }
+        )
     }
 
     // MARK: - Promotion / disk write
@@ -214,7 +289,17 @@ final class TrainingDataMiner: ObservableObject {
         let url = currentDailyFile(date: turn.recordedAt)
         do {
             if !fm.fileExists(atPath: url.path) {
+                // TOCTOU guard (drift from fix #91 pattern): each daily JSONL
+                // file accumulates full OpenAI fine-tuning records — user
+                // messages verbatim, tool call arguments, and assistant
+                // responses. High sensitivity: users paste credentials,
+                // PII, proprietary source into their turns. Narrow the
+                // initial seed write's birth mode to 0600; subsequent
+                // FileHandle appends inherit the file's mode.
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
                 try Data().write(to: url)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
             let handle = try FileHandle(forWritingTo: url)
             defer { try? handle.close() }
@@ -225,6 +310,18 @@ final class TrainingDataMiner: ObservableObject {
         } catch {
             lastError = "Failed to append: \(error.localizedDescription)"
             BiscuitsLog.storage.error("TrainingDataMiner write failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Public entry point for the idle scheduler. Promotes any pending turns
+    /// regardless of TTL — when called from idle the user has clearly stopped
+    /// adding follow-ups, so there's no reason to wait for the staleness timer.
+    func flushPendingTurns() {
+        guard isEnabled else { return }
+        let allTurns = Array(pendingByConversation.values)
+        pendingByConversation.removeAll()
+        for turn in allTurns {
+            promoteToDisk(turn: turn)
         }
     }
 
@@ -372,7 +469,16 @@ final class TrainingDataMiner: ObservableObject {
                 combined.append(UInt8(ascii: "\n"))
             }
         }
+        // TOCTOU guard (drift from fix #91 pattern): exported combined JSONL
+        // aggregates every promoted turn — user messages + tool args +
+        // assistant output — into a single file in the system tmp directory
+        // (broader reader surface than Application Support). Narrow the
+        // birth mode to 0600 so concurrent tmp scanners never see it
+        // world-readable.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try combined.write(to: tmp)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
         return tmp
     }
 

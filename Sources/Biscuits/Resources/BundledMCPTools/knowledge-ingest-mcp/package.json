@@ -1,0 +1,25 @@
+{
+  "name": "knowledge-ingest-mcp",
+  "version": "1.0.0",
+  "description": "Production knowledge-base ingestion MCP server — PDF/DOCX/HTML → chunked, embedded, queryable with citations.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "knowledge-ingest-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "pdf-parse": "^1.1.1",
+    "mammoth": "^1.6.0",
+    "better-sqlite3": "^11.3.0",
+    "@xenova/transformers": "^2.17.0",
+    "cheerio": "^1.0.0-rc.12"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

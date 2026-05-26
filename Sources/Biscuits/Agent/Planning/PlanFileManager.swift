@@ -432,11 +432,17 @@ final class PlanFileManager: ObservableObject {
             if let endRange = after.range(of: ")") {
                 let tsString = after[..<endRange.lowerBound].trimmingCharacters(in: .whitespaces)
                 completedAt = isoFormatter.date(from: tsString)
-                rest.removeSubrange(completedRange.lowerBound..<rest.index(endRange.upperBound, offsetBy: 0, limitedBy: rest.endIndex)!)
+                // BUG FIX: dropped the `rest.index(_:offsetBy:0,limitedBy:)!`
+                // force-unwrap — `endRange` already shares `rest`'s index space
+                // (Substring inherits parent indices), so `endRange.upperBound`
+                // is directly usable here.
+                rest.removeSubrange(completedRange.lowerBound..<endRange.upperBound)
                 rest = rest.trimmingCharacters(in: .whitespaces)
             }
         }
-        if let dash = rest.range(of: "—") {
+        // Use the double-space + em-dash delimiter that renderMarkdown emits
+        // ("  — ") to avoid splitting on em-dashes inside the label text.
+        if let dash = rest.range(of: "  — ") {
             note = String(rest[dash.upperBound...]).trimmingCharacters(in: .whitespaces)
             rest = String(rest[..<dash.lowerBound]).trimmingCharacters(in: .whitespaces)
         }
@@ -452,7 +458,14 @@ final class PlanFileManager: ObservableObject {
         if rest.hasPrefix("[") {
             if let close = rest.firstIndex(of: "]") {
                 let tsText = String(rest[rest.index(after: rest.startIndex)..<close])
-                if let parsed = isoFormatter.date(from: tsText) { ts = parsed }
+                if let parsed = isoFormatter.date(from: tsText) {
+                    ts = parsed
+                } else {
+                    // Invalid timestamp format — use distantPast to signal corruption
+                    // rather than silently substituting the current time.
+                    ts = Date.distantPast
+                    BiscuitsLog.assistant.warning("PlanFileManager: unparseable decision timestamp '\(tsText)'")
+                }
                 rest = String(rest[rest.index(after: close)...]).trimmingCharacters(in: .whitespaces)
             }
         }

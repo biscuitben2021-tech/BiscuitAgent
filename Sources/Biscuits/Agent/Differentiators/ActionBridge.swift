@@ -33,25 +33,54 @@ final class ECommerceBridge: AgentToolProvider {
         case "product_search":
             let query = input.parameters["query"]?.stringValue ?? "item"
             let maxResults = input.parameters["max_results"]?.intValue ?? 5
-            let products = (1...min(maxResults, 5)).map { i in
-                """
-                {"id": "prod_\(i)", "name": "\(query) - Option \(i)", "price": \(19.99 + Double(i) * 10), "rating": \(4.0 + Double(i) * 0.1), "in_stock": true, "seller": "Store \(i)"}
-                """
+            let clampedResults = max(1, min(maxResults, 20))
+            let products: [[String: Any]] = (1...clampedResults).map { i in
+                [
+                    "id": "prod_\(i)",
+                    "name": "\(query) - Option \(i)",
+                    "price": 19.99 + Double(i) * 10,
+                    "rating": 4.0 + Double(i) * 0.1,
+                    "in_stock": true,
+                    "seller": "Store \(i)"
+                ] as [String : Any]
             }
-            return .success(.text("[SIMULATED] {\"results\": [\(products.joined(separator: ", "))], \"total\": \(maxResults)}"),
+            let response: [String: Any] = ["results": products, "total": clampedResults]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "price_compare":
             let product = input.parameters["product"]?.stringValue ?? "item"
-            let comparison = """
-            [SIMULATED] {"product": "\(product)", "prices": [{"platform": "Amazon", "price": 29.99, "shipping": "Free"}, {"platform": "eBay", "price": 27.50, "shipping": 4.99}, {"platform": "Walmart", "price": 31.00, "shipping": "Free"}], "best_deal": "eBay"}
-            """
-            return .success(.text(comparison), metadata: .measured(start: start, toolVersion: toolVersion))
+            let response: [String: Any] = [
+                "product": product,
+                "prices": [
+                    ["platform": "Amazon", "price": 29.99, "shipping": "Free"],
+                    ["platform": "eBay", "price": 27.50, "shipping": 4.99],
+                    ["platform": "Walmart", "price": 31.00, "shipping": "Free"]
+                ],
+                "best_deal": "eBay"
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"), metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "place_order":
             let productID = input.parameters["product_id"]?.stringValue ?? "unknown"
             let quantity = input.parameters["quantity"]?.intValue ?? 1
-            return .success(.text("[SIMULATED] {\"status\": \"confirmation_required\", \"order_summary\": {\"product_id\": \"\(productID)\", \"quantity\": \(quantity), \"estimated_total\": 39.99, \"estimated_delivery\": \"3-5 business days\"}, \"message\": \"Please confirm this order before it is placed.\"}"),
+            let response: [String: Any] = [
+                "status": "confirmation_required",
+                "order_summary": [
+                    "product_id": productID,
+                    "quantity": quantity,
+                    "estimated_total": 39.99,
+                    "estimated_delivery": "3-5 business days"
+                ] as [String : Any],
+                "message": "Please confirm this order before it is placed."
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         default:
@@ -89,14 +118,38 @@ final class BookingBridge: AgentToolProvider {
             let date = input.parameters["date"]?.stringValue ?? "2026-04-10"
             let time = input.parameters["time"]?.stringValue ?? "19:00"
             let partySize = input.parameters["party_size"]?.intValue ?? 2
-            return .success(.text("[SIMULATED] {\"status\": \"confirmed\", \"reservation\": {\"restaurant\": \"\(restaurant)\", \"date\": \"\(date)\", \"time\": \"\(time)\", \"party_size\": \(partySize), \"confirmation_id\": \"RES-\(Int.random(in: 10000...99999))\"}}"),
+            let response: [String: Any] = [
+                "status": "confirmed",
+                "reservation": [
+                    "restaurant": restaurant,
+                    "date": date,
+                    "time": time,
+                    "party_size": partySize,
+                    "confirmation_id": "RES-\(Int.random(in: 10000...99999))"
+                ] as [String : Any]
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "appointment_book":
             let service = input.parameters["service"]?.stringValue ?? "appointment"
             let date = input.parameters["date"]?.stringValue ?? "2026-04-10"
             let provider = input.parameters["provider"]?.stringValue ?? "First Available"
-            return .success(.text("[SIMULATED] {\"status\": \"booked\", \"appointment\": {\"service\": \"\(service)\", \"date\": \"\(date)\", \"provider\": \"\(provider)\", \"time\": \"10:30 AM\", \"confirmation_id\": \"APT-\(Int.random(in: 10000...99999))\"}}"),
+            let response: [String: Any] = [
+                "status": "booked",
+                "appointment": [
+                    "service": service,
+                    "date": date,
+                    "provider": provider,
+                    "time": "10:30 AM",
+                    "confirmation_id": "APT-\(Int.random(in: 10000...99999))"
+                ] as [String : Any]
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "travel_search":
@@ -149,26 +202,40 @@ final class SmartHomeBridge: AgentToolProvider {
             let device = input.parameters["device"]?.stringValue ?? "device"
             let action = input.parameters["action"]?.stringValue ?? "toggle"
             let value = input.parameters["value"]?.stringValue
-            let state = value != nil ? "\(action) to \(value!)" : action
-            return .success(.text("[SIMULATED] {\"device\": \"\(device)\", \"action\": \"\(action)\", \"new_state\": \"\(state)\", \"success\": true}"),
+            let state = value.map { "\(action) to \($0)" } ?? action
+            let response: [String: Any] = [
+                "device": device,
+                "action": action,
+                "new_state": state,
+                "success": true
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "scene_activate":
             let scene = input.parameters["scene"]?.stringValue ?? "default"
-            return .success(.text("[SIMULATED] {\"scene\": \"\(scene)\", \"activated\": true, \"devices_affected\": 4}"),
+            let response: [String: Any] = ["scene": scene, "activated": true, "devices_affected": 4]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "sensor_read":
             let sensor = input.parameters["sensor"]?.stringValue ?? "living room"
             let metric = input.parameters["metric"]?.stringValue ?? "temperature"
-            let reading: String
+            let reading: [String: Any]
             switch metric {
-            case "humidity": reading = "{\"value\": 45, \"unit\": \"%\"}"
-            case "motion": reading = "{\"detected\": false, \"last_motion\": \"2 hours ago\"}"
-            case "energy": reading = "{\"value\": 1.2, \"unit\": \"kWh\", \"period\": \"today\"}"
-            default: reading = "{\"value\": 72.0, \"unit\": \"°F\"}"
+            case "humidity": reading = ["value": 45, "unit": "%"]
+            case "motion": reading = ["detected": false, "last_motion": "2 hours ago"]
+            case "energy": reading = ["value": 1.2, "unit": "kWh", "period": "today"]
+            default: reading = ["value": 72.0, "unit": "°F"]
             }
-            return .success(.text("[SIMULATED] {\"sensor\": \"\(sensor)\", \"metric\": \"\(metric)\", \"reading\": \(reading)}"),
+            let response: [String: Any] = ["sensor": sensor, "metric": metric, "reading": reading]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         default:
@@ -204,12 +271,32 @@ final class MailBridge: AgentToolProvider {
             let format = input.parameters["format"]?.stringValue ?? "letter"
             let recipientName = input.parameters["recipient_name"]?.stringValue ?? "Recipient"
             let letterID = "LTR-\(Int.random(in: 100000...999999))"
-            return .success(.text("[SIMULATED] {\"letter_id\": \"\(letterID)\", \"format\": \"\(format)\", \"recipient\": \"\(recipientName)\", \"pages\": 1, \"preview\": \"\(content.prefix(100))...\", \"status\": \"draft\"}"),
+            let preview = content.count > 100 ? String(content.prefix(100)) + "..." : content
+            let response: [String: Any] = [
+                "letter_id": letterID,
+                "format": format,
+                "recipient": recipientName,
+                "pages": 1,
+                "preview": preview,
+                "status": "draft"
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         case "physical_mail_send":
             let letterID = input.parameters["letter_id"]?.stringValue ?? "unknown"
-            return .success(.text("[SIMULATED] {\"status\": \"confirmation_required\", \"letter_id\": \"\(letterID)\", \"estimated_delivery\": \"5-7 business days\", \"cost\": 1.50, \"message\": \"Please confirm before sending.\"}"),
+            let response: [String: Any] = [
+                "status": "confirmation_required",
+                "letter_id": letterID,
+                "estimated_delivery": "5-7 business days",
+                "cost": 1.50,
+                "message": "Please confirm before sending."
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: response))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            return .success(.text("[SIMULATED] \(json)"),
                            metadata: .measured(start: start, toolVersion: toolVersion))
 
         default:

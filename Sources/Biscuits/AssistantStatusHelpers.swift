@@ -9,6 +9,30 @@ extension AssistantService {
     func updateToolStatus(_ status: VMAgentStatus, task: String, appID: String? = nil) {
         lastActivityAt = Date()
         vmState?.updateAgentStatus(status, task: task, appID: appID)
+        // Feed the live activity ticker under the golden circle. Status
+        // transitions to .idle complete the latest running entry; all
+        // others either start a new entry (if task changed) or are no-ops.
+        if status == .idle {
+            vmState?.completeLatestActivity(success: true)
+        } else if !task.isEmpty {
+            let icon = appID.map { Self.iconFromAppID($0) }
+                ?? AgentOSActivityIcon.symbol(for: task.lowercased())
+            vmState?.pushActivity(icon: icon, label: task)
+        }
+    }
+
+    /// Best-effort icon lookup when we only know the owning app id.
+    private static func iconFromAppID(_ id: String) -> String {
+        switch id {
+        case "files":    return "folder"
+        case "code":     return "chevron.left.forwardslash.chevron.right"
+        case "terminal": return "terminal"
+        case "browser":  return "safari"
+        case "notes":    return "note.text"
+        case "database": return "cylinder"
+        case "image":    return "photo"
+        default: return "bolt.horizontal"
+        }
     }
 
     func statusForTool(named toolName: String) -> VMAgentStatus {

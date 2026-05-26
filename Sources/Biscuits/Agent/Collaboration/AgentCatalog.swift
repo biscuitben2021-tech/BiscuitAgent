@@ -34,17 +34,37 @@ final class AgentCatalog: ObservableObject {
 
         guard let enumerator = fm.enumerator(
             at: agentsDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             BiscuitsLog.assistant.warning("Could not enumerate agents directory: \(self.agentsDirectory.path)")
             isLoaded = true
             return
         }
 
+        // Canonicalise the agents directory once so we can verify every loaded
+        // file lives strictly underneath it. Resolves symlinks so a `..`-bearing
+        // canonical comparison can't be tricked by an intermediate link.
+        let canonicalRoot = URL(fileURLWithPath: agentsDirectory.path)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+
         while let fileURL = enumerator.nextObject() as? URL {
             guard fileURL.pathExtension == "md" else { continue }
             guard shouldInclude(fileURL) else { continue }
+
+            // BUG FIX (path traversal): the agents directory lives under the
+            // user's `~/Library/Application Support/Biscuits/v2/Agents/` and is
+            // user-writable. A symlink (or symlinked subdir) placed inside it
+            // would otherwise let `FileManager.enumerator` walk into arbitrary
+            // filesystem locations and parse any `.md` it finds as agent
+            // markdown — handing the resulting (attacker-controlled) prompt
+            // body straight into every system prompt. Skip symlinked files
+            // and verify each survivor resolves to a path inside the agents
+            // directory.
+            let values = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if values?.isSymbolicLink == true { continue }
+            let resolvedPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedPath.hasPrefix(canonicalRoot + "/") || resolvedPath == canonicalRoot else { continue }
 
             // Derive division from the parent directory name
             let division = fileURL.deletingLastPathComponent().lastPathComponent
@@ -118,13 +138,43 @@ final class AgentCatalog: ObservableObject {
 
         guard let enumerator = fm.enumerator(
             at: source,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return }
 
+        // BUG FIX (path traversal on copy): the agents directory is
+        // user-controlled. Even though the bundle source is trusted, the
+        // computed destination must never escape `agentsDirectory` via a
+        // `..`-bearing relative path. Canonicalise the destination root once
+        // and refuse copies whose final path doesn't live underneath it.
+        let canonicalDestRoot = URL(fileURLWithPath: agentsDirectory.path)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+
         while let fileURL = enumerator.nextObject() as? URL {
-            let relativePath = fileURL.path.replacingOccurrences(of: source.path, with: "")
+            // Skip symlinks inside the source — copying a link could either
+            // smuggle attacker-controlled content (if the source dir is ever
+            // user-editable in a future shipping configuration) or duplicate
+            // unrelated files into the agents directory.
+            let linkValues = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if linkValues?.isSymbolicLink == true { continue }
+
+            // BUG FIX: `replacingOccurrences` replaces every match, not just
+            // the prefix. If `source.path` happened to appear later in the
+            // file URL (nested copy, symlink loop), inner copies would also
+            // be stripped, producing a corrupted destination path. Use a
+            // strict prefix strip.
+            let sourcePath = source.path
+            let relativePath: String
+            if fileURL.path.hasPrefix(sourcePath) {
+                relativePath = String(fileURL.path.dropFirst(sourcePath.count))
+            } else {
+                continue
+            }
             let destURL = agentsDirectory.appendingPathComponent(relativePath)
+
+            // Containment check: refuse any destination outside the agents root.
+            let canonicalDest = destURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard canonicalDest.hasPrefix(canonicalDestRoot + "/") || canonicalDest == canonicalDestRoot else { continue }
 
             var isDir: ObjCBool = false
             fm.fileExists(atPath: fileURL.path, isDirectory: &isDir)

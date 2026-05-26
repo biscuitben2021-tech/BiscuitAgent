@@ -12,6 +12,13 @@ import Foundation
 /// `AssistantToolRouter` directly.
 enum StreamParser {
 
+    /// Hard cap on accumulated tool-argument JSON per block. A
+    /// misbehaving or malicious model endpoint can stream
+    /// `input_json_delta` frames forever without an accompanying
+    /// `content_block_stop`, OOMing the app. 1 MiB is well above any
+    /// legitimate tool invocation and still cheap to drop on overflow.
+    static let maxToolArgsBytes: Int = 1 * 1024 * 1024
+
     // MARK: - Types
 
     /// Closure signature for tool-argument repair/validation. Matches the
@@ -38,14 +45,20 @@ enum StreamParser {
         onTextDelta: (String) -> Void,
         onToolReady: (ToolCall) -> Void,
         parseToolArguments: ToolArgumentParser
-    ) async {
+    ) async throws {
         let eventType = json["type"] as? String
         let blockIndex = json["index"] as? Int ?? 0
 
+        // Surface mid-stream `error` events (overloaded_error, rate_limit_error,
+        // invalid_request_error, ...). Without this branch the parser silently
+        // returned and the user saw an empty bubble or half-formed answer.
+        if eventType == "error", let err = json["error"] as? [String: Any] {
+            let kind = (err["type"] as? String) ?? "error"
+            let msg = (err["message"] as? String) ?? "Unknown Anthropic streaming error"
+            throw AssistantServiceError.apiError("Anthropic \(kind): \(msg)")
+        }
+
         // message_start: extract input token count + prompt cache breakdown.
-        // Anthropic surfaces cache_creation_input_tokens (cache write) and
-        // cache_read_input_tokens (cache hit) here so we can drive the cache hit
-        // rate panel and bill the right amount.
         if eventType == "message_start",
            let message = json["message"] as? [String: Any],
            let usage = message["usage"] as? [String: Any] {
@@ -60,11 +73,18 @@ enum StreamParser {
             }
         }
 
-        // message_delta: extract final output token count
-        if eventType == "message_delta",
-           let usage = json["usage"] as? [String: Any],
-           let outputTokens = usage["output_tokens"] as? Int {
-            metrics.outputTokens = outputTokens
+        // message_delta: extract final output token count, stop_reason, and
+        // any cache token updates (Anthropic may surface them here too).
+        if eventType == "message_delta" {
+            if let delta = json["delta"] as? [String: Any],
+               let reason = delta["stop_reason"] as? String {
+                metrics.stopReason = reason
+            }
+            if let usage = json["usage"] as? [String: Any] {
+                if let outputTokens = usage["output_tokens"] as? Int { metrics.outputTokens = outputTokens }
+                if let cacheCreation = usage["cache_creation_input_tokens"] as? Int { metrics.cacheCreationInputTokens = cacheCreation }
+                if let cacheRead = usage["cache_read_input_tokens"] as? Int { metrics.cacheReadInputTokens = cacheRead }
+            }
         }
 
         // content_block_start: record tool_use block metadata so we know id + name
@@ -92,7 +112,17 @@ enum StreamParser {
             }
             if delta["type"] as? String == "input_json_delta",
                let partial = delta["partial_json"] as? String {
-                partialBlocks[blockIndex]?.args.append(partial)
+                if var block = partialBlocks[blockIndex] {
+                    if block.args.utf8.count + partial.utf8.count > Self.maxToolArgsBytes {
+                        // Overflow: drop the block. `content_block_stop`
+                        // will find nothing and skip it. Logged via the
+                        // router when the empty tool call bubbles up.
+                        partialBlocks.removeValue(forKey: blockIndex)
+                    } else {
+                        block.args.append(partial)
+                        partialBlocks[blockIndex] = block
+                    }
+                }
             }
         }
 
@@ -111,10 +141,14 @@ enum StreamParser {
 
     /// Parse an OpenAI SSE chunk. OpenAI sends `choices[0].delta.content` for text
     /// and `choices[0].delta.tool_calls` for tool calls (streamed incrementally).
+    /// DeepSeek-Reasoner and other thinking-mode providers also stream
+    /// `choices[0].delta.reasoning_content` — accumulated separately into
+    /// `reasoningContent` so the next turn can echo it back.
     /// `onTextDelta` is called with the raw fragment from each chunk.
     static func parseOpenAISSE(
         _ json: [String: Any],
         text: inout String,
+        reasoningContent: inout String,
         partialToolCalls: inout [Int: (id: String, name: String, args: String)],
         metrics: inout StreamingMetrics,
         onTextDelta: (String) -> Void
@@ -142,16 +176,86 @@ enum StreamParser {
             onTextDelta(content)
         }
 
+        // OpenAI safety refusals stream in `choices[0].delta.refusal` (string)
+        // or as `refusal_content` blocks. Capture and surface — without this the
+        // user sees an empty response instead of the explanation.
+        if let refusal = delta["refusal"] as? String, !refusal.isEmpty {
+            metrics.refusalText += refusal
+            // Also forward to the text bubble so the user actually sees it.
+            text += refusal
+            onTextDelta(refusal)
+        }
+
+        // Final stop reason on the last chunk (`choices[0].finish_reason`).
+        if let finishReason = choices.first?["finish_reason"] as? String {
+            metrics.stopReason = finishReason
+        }
+
+        // DeepSeek-Reasoner / V3.2-Exp thinking mode: streamed CoT arrives in
+        // `delta.reasoning_content`. Accumulate it but DON'T forward to
+        // `onTextDelta` — the user-facing bubble shouldn't grow with internal
+        // reasoning. We still need the full string so the assistant message
+        // round-trips back to the API on the next turn.
+        if let reasoning = delta["reasoning_content"] as? String {
+            reasoningContent += reasoning
+        }
+
         if let tcs = delta["tool_calls"] as? [[String: Any]] {
             for tc in tcs {
                 let index = tc["index"] as? Int ?? 0
-                if let id = tc["id"] as? String {
-                    let name = (tc["function"] as? [String: Any])?["name"] as? String ?? ""
+                // BUG FIX (OpenAI streaming tool-call spec): the `id` and `name`
+                // fields arrive once per index on the first chunk; subsequent
+                // chunks reference the tool call by `index` only and carry
+                // argument deltas. The old code unconditionally wrote a fresh
+                // tuple whenever `id` was present, which wiped any args that
+                // had already accumulated. That's a regression if a provider
+                // (or a retransmitted chunk, or a weaker model's server path)
+                // re-sends `id` on a later chunk — the accumulator loses
+                // everything parsed so far and the tool call is emitted with
+                // an empty arguments object, silently dropping whatever the
+                // model actually generated. Initialize-if-absent, merge-
+                // otherwise so a repeat `id` is a no-op and the `name` is
+                // only set if we don't already have one.
+                let fn = tc["function"] as? [String: Any]
+                if partialToolCalls[index] == nil {
+                    let id = tc["id"] as? String ?? ""
+                    let name = fn?["name"] as? String ?? ""
                     partialToolCalls[index] = (id: id, name: name, args: "")
+                } else {
+                    if let id = tc["id"] as? String, !id.isEmpty,
+                       var existing = partialToolCalls[index], existing.id.isEmpty {
+                        existing.id = id
+                        partialToolCalls[index] = existing
+                    }
+                    if let name = fn?["name"] as? String, !name.isEmpty,
+                       var existing = partialToolCalls[index], existing.name.isEmpty {
+                        existing.name = name
+                        partialToolCalls[index] = existing
+                    }
                 }
-                if let fn = tc["function"] as? [String: Any],
+                if let fn,
                    let argChunk = fn["arguments"] as? String {
-                    partialToolCalls[index]?.args.append(argChunk)
+                    if var call = partialToolCalls[index] {
+                        if call.args.utf8.count + argChunk.utf8.count > Self.maxToolArgsBytes {
+                            // MEDIUM fix (M9, 2026-05-18 core-services audit):
+                            // log the drop so the user-visible "model didn't
+                            // call the tool" path traces back to a framework
+                            // limit. Without this, the silent drop looked
+                            // like the model decided not to call — but in
+                            // reality the framework discarded a 1.1+ MB
+                            // arguments payload. The next iteration of this
+                            // fix should emit a synthetic tool result with
+                            // isError: true so the LLM can recover (the
+                            // dispatcher boundary isn't reachable from here).
+                            BiscuitsLog.assistant.warning(
+                                "Tool call \(call.name, privacy: .public) (index \(index)) arguments exceeded \(Self.maxToolArgsBytes) bytes — dropping"
+                            )
+                            partialToolCalls.removeValue(forKey: index)
+                        } else {
+                            call.args.append(argChunk)
+                            partialToolCalls[index] = call
+                        }
+                    }
                 }
             }
         }
@@ -216,6 +320,14 @@ enum StreamParser {
             throw AssistantServiceError.decodingError("Bad response")
         }
         var text = msg["content"] as? String ?? ""
+        // DeepSeek-Reasoner / V3.2-Exp thinking mode returns the chain-of-thought
+        // alongside the final answer in `reasoning_content`. We capture it here
+        // and store it on `AssistantMessage.reasoningContent` so the next turn's
+        // request can echo it back — DeepSeek's thinking endpoint rejects
+        // follow-up calls that omit it ("The reasoning_content in the thinking
+        // mode must be passed back to the API."). Other OpenAI-compatible
+        // providers ignore the field on input, so always-on capture is safe.
+        let reasoning = (msg["reasoning_content"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         var calls: [ToolCall]?
         if let raw = msg["tool_calls"] as? [[String: Any]] {
             var collected: [ToolCall] = []
@@ -249,7 +361,8 @@ enum StreamParser {
                 inputTokens: promptTokens,
                 outputTokens: completionTokens,
                 cacheReadInputTokens: (cachedTokens ?? 0) > 0 ? cachedTokens : nil
-            ))
+            ),
+            reasoningContent: reasoning)
     }
 
     /// Parse a complete (non-streaming) Anthropic response body.

@@ -65,7 +65,11 @@ extension ChatViewModel {
             // proceed using the assumption.
             do {
                 let followup = "[Auto-continue] Proceed with the assumption: \(result.assumption)"
-                try await assistantService.send(userText: followup, conversation: &conv, skipUserAppend: true)
+                // BUG FIX (HIGH): pass skipUserAppend: false so the follow-up text
+                // is actually appended to conversation.messages and sent to the LLM.
+                // With skipUserAppend: true, the text was never added to the prompt
+                // and the model received no fresh user instruction.
+                try await assistantService.send(userText: followup, conversation: &conv, skipUserAppend: false)
             } catch {
                 // Best-effort: if the auto-continue fails the user can still
                 // type their own reply. We don't surface the error.

@@ -136,8 +136,21 @@ struct VizTreeNode: Codable, Equatable {
 
     /// Total node count in the subtree rooted here (including self). Used
     /// by layout algorithms to pre-size their layout buffers.
+    /// BUG FIX: explicit iterative walk so an agent-supplied 10,000-deep
+    /// tree cannot blow the stack here even before the layout routine has
+    /// a chance to apply its own caps.
     var nodeCount: Int {
-        1 + (children ?? []).reduce(0) { $0 + $1.nodeCount }
+        var count = 0
+        var stack: [VizTreeNode] = [self]
+        // 1,000,000 is high enough to never matter for legitimate inputs but
+        // low enough to keep this O(n) traversal from running unbounded.
+        let hardCap = 1_000_000
+        while let n = stack.popLast() {
+            count += 1
+            if count >= hardCap { break }
+            if let kids = n.children { stack.append(contentsOf: kids) }
+        }
+        return count
     }
 }
 

@@ -1,0 +1,16 @@
+{
+  "name": "secret-scanner-mcp",
+  "version": "1.0.0",
+  "description": "Secret / credential scanner MCP server. Entropy + pattern-based detection across files, directories, env dumps, and git history. Zero-dependency, argv-safe, read-only.",
+  "type": "module",
+  "bin": {
+    "secret-scanner-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}

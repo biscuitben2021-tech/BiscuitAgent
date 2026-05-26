@@ -36,6 +36,18 @@ struct SettingsView: View {
     /// Optional handle to the chat view-model. The budget dashboard uses it
     /// to look up conversation titles by id.
     var chatVM: ChatViewModel?
+    /// Optional handle to the in-flight self-learn tool drafts store
+    /// (Killer Feature 1, Phase F). nil until a workspace is adopted —
+    /// the Tools tab renders a placeholder in that case.
+    var toolDraftStore: ToolDraftStore?
+    /// Optional handle to the self-learn tool dispatcher (Killer Feature 1,
+    /// Phase F). Drives the Install / Discard / Uninstall actions in the
+    /// SelfLearnDraftsView. nil until a workspace is adopted.
+    var selfLearnTool: SelfLearnTool?
+    /// Optional handle to the workspace credentials lock (Killer Feature 1,
+    /// Phase F). Used by the SelfLearnDraftsView for "Show in Finder" path
+    /// computation. nil until a workspace is adopted.
+    var credentialsLock: CredentialsLock?
 
     @StateObject private var modelDiscovery = ModelDiscoveryService()
     @State private var selectedTab: SettingsTab = .general
@@ -47,6 +59,8 @@ struct SettingsView: View {
     @State private var showPlatformGateway = false
     @State private var showEvals = false
     @State private var showBudgetDashboard = false
+    @State private var showEgressLog = false
+    @State private var showSecuritySettings = false
 
     enum SettingsTab: String, CaseIterable, Identifiable {
         case general = "General"
@@ -93,6 +107,11 @@ struct SettingsView: View {
     @State private var emailConnecting = false
     @State private var emailStatusMessage: String?
 
+    // BUG FIX: debounce settings search so we don't whip selectedTab around on
+    // every keystroke (the project guardrails anti-pattern #4 family — high-rate signal
+    // driving big-view invalidation).
+    @State private var searchDebounceTask: Task<Void, Never>?
+
     private let accentGold = Color(hex: "#C89B3C")
 
     var body: some View {
@@ -114,9 +133,16 @@ struct SettingsView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 6)
                 .onChange(of: searchText) { newValue in
-                    if let firstMatch = SettingsSearchHelper.search(query: newValue).first,
-                       let tab = SettingsTab(rawValue: firstMatch.tab) {
-                        selectedTab = tab
+                    // BUG FIX: debounce tab-switch so typing doesn't yank the
+                    // selectedTab across the tree on every keystroke.
+                    searchDebounceTask?.cancel()
+                    searchDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard !Task.isCancelled else { return }
+                        if let firstMatch = SettingsSearchHelper.search(query: newValue).first,
+                           let tab = SettingsTab(rawValue: firstMatch.tab) {
+                            selectedTab = tab
+                        }
                     }
                 }
 
@@ -267,6 +293,21 @@ struct SettingsView: View {
                                 .font(.system(size: 12, design: .monospaced))
                         }
 
+                        if settingsStore.settings.modelProvider != .none {
+                            VStack(alignment: .leading, spacing: 4) {
+                                TextField(
+                                    "Fallback model (empty = no fallback)",
+                                    text: $settingsStore.settings.fallbackModelName
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                Text("When the primary model fails (timeout, API error, rate limit), the agent retries with this model on the same provider. Leave empty to disable.")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
                         // Provider test button
                         if settingsStore.settings.modelProvider != .none, let hc = healthCheck {
                             Button(action: { showProviderTest = true }) {
@@ -287,6 +328,30 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var generalTabContent: some View {
+                    settingsSection("Appearance") {
+                        Picker("Mode", selection: $settingsStore.settings.appearanceMode) {
+                            ForEach(AppearanceMode.allCases, id: \.id) { mode in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mode.title)
+                                    Text(mode.description)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .tag(mode)
+                            }
+                        }
+                        .pickerStyle(.radioGroup)
+
+                        Divider()
+
+                        Toggle("Animated golden orb wallpaper",
+                               isOn: $settingsStore.settings.enableAmbientWallpaper)
+                        Text("Disabled automatically when 'Reduce Motion' is on.")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     settingsSection("Assistant") {
                         TextField("Name", text: $settingsStore.settings.assistantName)
                             .textFieldStyle(.roundedBorder)
@@ -316,6 +381,29 @@ struct SettingsView: View {
                             }
                         }
                         .pickerStyle(.radioGroup)
+
+                        Divider()
+
+                        Toggle("Workspace Freedom (recommended)",
+                               isOn: $settingsStore.settings.agentWorkspaceFreedomMode)
+                        Text("Let the agent edit, run, and create freely inside its workspace folder. The seatbelt sandbox keeps every action contained — host files, the credentials vault, and external sends still require explicit approval.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Divider()
+
+                        Toggle("Enable Fast Mode (parallel sub-agent teams)",
+                               isOn: $settingsStore.settings.fastModeEnabled)
+                        if settingsStore.settings.fastModeEnabled {
+                            Stepper("Default team size: \(settingsStore.settings.fastModeDefaultTeamSize)",
+                                    value: $settingsStore.settings.fastModeDefaultTeamSize,
+                                    in: 1...5)
+                            Text("Agents fan out into parallel teams for complex tasks. Each team member's tool calls still flow through the permission matrix.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
 
                     // Self-Critique
@@ -351,10 +439,43 @@ struct SettingsView: View {
                                 .frame(width: 30, alignment: .trailing)
                                 .foregroundColor(.secondary)
                         }
+
+                        Divider()
+
+                        Text("Verification Gate")
+                            .font(.system(size: 13, weight: .semibold))
+                        Picker("Verification", selection: $settingsStore.settings.verificationStrictness) {
+                            ForEach(VerificationStrictness.allCases, id: \.id) { strictness in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(strictness.title)
+                                    Text(strictness.description)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .tag(strictness)
+                            }
+                        }
+                        .pickerStyle(.radioGroup)
+                        .labelsHidden()
+
+                        Stepper(
+                            "Max verification reminders: \(settingsStore.settings.maxVerificationReminders)",
+                            value: $settingsStore.settings.maxVerificationReminders,
+                            in: 0...6
+                        )
                     }
 
                     // Independence — bias for `UncertaintyCalibrator`
                     independenceSection
+
+                    // Phase 2 (Agent Auto): allowlists + caps. Surfaces the
+                    // settings the first-use sheet promises ("Settings →
+                    // Autonomy"). Read-only allowlist display for now —
+                    // editing the lists is intentionally surfaced via the
+                    // typed flow (per-domain approve-once-and-add) so we
+                    // don't ship a free-form text input that fails closed
+                    // semantics.
+                    agentAutoSettingsSection
 
                     // Grounding (anti-hallucination)
                     settingsSection("Grounding (anti-hallucination)") {
@@ -375,6 +496,81 @@ struct SettingsView: View {
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                    }
+
+                    // Context Compaction
+                    settingsSection("Context Compaction") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("How aggressively the agent summarizes old turns when approaching the token budget. Trade-off between context freshness and token cost.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Picker("Mode", selection: $settingsStore.settings.compactionMode) {
+                                ForEach(CompactionMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            Text(settingsStore.settings.compactionMode.helpText)
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if settingsStore.settings.compactionMode != .off {
+                                HStack {
+                                    Text("Trigger threshold")
+                                    Slider(
+                                        value: $settingsStore.settings.compactionThreshold,
+                                        in: 0.3...0.95,
+                                        step: 0.05
+                                    )
+                                    Text(String(format: "%.0f%%", settingsStore.settings.compactionThreshold * 100))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(width: 40, alignment: .trailing)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    }
+
+                    // Speech (Whisper STT)
+                    settingsSection("Speech-to-Text (Whisper)") {
+                        Picker("Model", selection: $settingsStore.settings.whisperModel) {
+                            Text("Small (default, ~244MB)").tag("small")
+                            Text("Base (faster, ~74MB)").tag("base")
+                            Text("Tiny (fastest, ~39MB)").tag("tiny")
+                        }
+                        Picker("Language", selection: $settingsStore.settings.whisperLanguage) {
+                            Text("Auto-detect").tag("")
+                            Text("English").tag("en")
+                            Text("Chinese").tag("zh")
+                        }
+                        Text("Larger models are more accurate but slower. Restart required after changing model.")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // Privacy & Integrations
+                    settingsSection("Privacy & Integrations") {
+                        Toggle("Enable calendar access (reads upcoming events on request)",
+                               isOn: $settingsStore.settings.calendarEnabled)
+                        Toggle("Sync Mac clipboard with VM clipboard",
+                               isOn: $settingsStore.settings.clipboardSyncEnabled)
+                        Toggle("Enable Agent Network (send messages/files to peers)",
+                               isOn: $settingsStore.settings.agentNetworkEnabled)
+                        Toggle("Collect training data from high-scoring turns",
+                               isOn: $settingsStore.settings.collectTrainingData)
+
+                        Divider()
+
+                        Toggle("Legacy: share API key with VM environment",
+                               isOn: $settingsStore.settings.shareAPIKeyWithVM)
+                        Text("Not needed for the Claude Code tab or delegate. When on, exports ANTHROPIC_API_KEY into the VM's ~/.bashrc for every command in that environment. Off by default for security.")
+                            .font(.system(size: 10))
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
     }
 
@@ -399,6 +595,27 @@ struct SettingsView: View {
                     if let ctm = customToolManager {
                         settingsSection("Custom Tools") {
                             CustomToolsView(manager: ctm)
+                        }
+                    }
+
+                    // Self-Learn Drafts (Killer Feature 1, Phase F)
+                    // Lives next to "Custom Tools" because it's the agent-
+                    // driven counterpart of the user-driven panel above —
+                    // same target on disk (`<workspace>/.biscuits/v2/CustomTools/`),
+                    // different authoring origin.
+                    settingsSection("Self-Learn Drafts") {
+                        if let dStore = toolDraftStore,
+                           let slt = selfLearnTool,
+                           let lock = credentialsLock,
+                           let ctm = customToolManager {
+                            SelfLearnDraftsView(
+                                draftStore: dStore,
+                                customToolManager: ctm,
+                                selfLearnTool: slt,
+                                credentialsLock: lock
+                            )
+                        } else {
+                            SelfLearnDraftsPlaceholder()
                         }
                     }
 
@@ -581,6 +798,15 @@ struct SettingsView: View {
                     // Workspace Folders (git-like branching)
                     WorkspaceFolderSettingsView(folderManager: workspaceFolderManager)
 
+                    // Linux Packages (Phase 4b — Decision E, 2026-05-13 locked decisions).
+                    // In-app installer UI that calls `apk add` / `apk del` INSIDE the
+                    // Alpine VM via the serial console, so users can grow the agent's
+                    // toolbox beyond the bundled recommended-set without dropping to
+                    // a terminal.
+                    settingsSection("Linux Packages") {
+                        LinuxPackageInstallerView(vmState: vmState)
+                    }
+
                     // Multi-Platform Chat
                     settingsSection("Chat Platforms") {
                         if let gw = chatPlatformGateway {
@@ -682,8 +908,59 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .sheet(isPresented: $showToolAudit) {
-                                ToolAuditPanelView(eventStore: es)
+                                ToolAuditPanelView(eventStore: es, chatVM: chatVM)
                             }
+                        }
+
+                        // Network Activity (Phase 4 egress log)
+                        Button(action: { showEgressLog = true }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "network")
+                                    .foregroundColor(accentGold)
+                                    .frame(width: 16)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Network Activity")
+                                        .font(.system(size: 13))
+                                    Text("Every outbound request the agent made")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .sheet(isPresented: $showEgressLog) {
+                            EgressLogView()
+                                .environmentObject(settingsStore)
+                        }
+
+                        // Security Settings (Phase 5)
+                        Button(action: { showSecuritySettings = true }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "shield.lefthalf.filled")
+                                    .foregroundColor(accentGold)
+                                    .frame(width: 16)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Security")
+                                        .font(.system(size: 13))
+                                    Text("Allowlist, injection scanner, egress retention")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .sheet(isPresented: $showSecuritySettings) {
+                            SecuritySettingsView()
+                                .environmentObject(settingsStore)
+                                .frame(minWidth: 640, minHeight: 600)
                         }
 
                         // Tool Result Cache stats
@@ -691,17 +968,21 @@ struct SettingsView: View {
                             toolResultCacheRow
                         }
 
-                        // VM Readiness
+                        // AgentOS — new-style readiness + reset dashboard.
+                        // Replaces the legacy "VM Readiness" button which
+                        // pointed at a Linux-VM-era view. AgentOS has no
+                        // VM, so the new view surfaces what actually matters:
+                        // root directory, sandbox profile, reveal in Finder.
                         if let vm = vmState {
                             Button(action: { showVMReadiness = true }) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "desktopcomputer")
+                                    Image(systemName: "cpu.fill")
                                         .foregroundColor(accentGold)
                                         .frame(width: 16)
                                     VStack(alignment: .leading, spacing: 1) {
-                                        Text("VM Readiness")
+                                        Text("Agent")
                                             .font(.system(size: 13))
-                                        Text("Boot assets, disk image, shared folder, controls")
+                                        Text("Status, storage, sandbox, reset")
                                             .font(.system(size: 11))
                                             .foregroundColor(.secondary)
                                     }
@@ -714,7 +995,9 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .sheet(isPresented: $showVMReadiness) {
-                                VMReadinessView(vmState: vm)
+                                AgentOSHealthView()
+                                    .environmentObject(vm)
+                                    .frame(minWidth: 560, minHeight: 460)
                             }
                         }
 
@@ -792,7 +1075,11 @@ struct SettingsView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(.red)
                                 ScrollView {
-                                    Text(log)
+                                    // BUG FIX (anti-pattern #5): cap crash log
+                                    // text. ScrollView height-clips but TextKit
+                                    // still measures the whole string and stalls
+                                    // for multi-MB logs. Full log still copies.
+                                    Text(Self.capForRender(log))
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundColor(.secondary)
                                         .textSelection(.enabled)
@@ -971,6 +1258,14 @@ struct SettingsView: View {
         }
     }
 
+    /// the project guardrails anti-pattern #5: cap external strings before rendering. The
+    /// caller is expected to provide a Copy button for the full value.
+    fileprivate static func capForRender(_ s: String) -> String {
+        let cap = 32_768
+        if s.count <= cap { return s }
+        return String(s.prefix(cap)) + "\n\n[Truncated — use Copy for full text]"
+    }
+
     private func runOrganizeNow() {
         guard let organizer = workspaceOrganizer else {
             workspaceOrganizeMessage = "Workspace organizer not ready — start the VM first."
@@ -978,7 +1273,10 @@ struct SettingsView: View {
         }
         workspaceOrganizeBusy = true
         workspaceOrganizeMessage = nil
-        Task {
+        // BUG FIX: explicitly hop to MainActor for @State writes. The organizer
+        // can resume off-main and SwiftUI will issue purple warnings + missed
+        // redraws otherwise.
+        Task { @MainActor in
             let summary = await organizer.organizeLooseFiles()
             workspaceOrganizeBusy = false
             if summary.moves.isEmpty && summary.errors.isEmpty {
@@ -997,7 +1295,16 @@ struct SettingsView: View {
             set: { enabled in
                 settingsStore.settings.localServerEnabled = enabled
                 if enabled {
-                    try? server.start(port: settingsStore.settings.localServerPort)
+                    // BUG FIX: surface server.start failures instead of silently
+                    // dropping them. The toggle was leaving `localServerEnabled`
+                    // set to true even when start() threw, so the UI showed
+                    // "enabled" while the server was actually off.
+                    do {
+                        try server.start(port: settingsStore.settings.localServerPort)
+                    } catch {
+                        BiscuitsLog.diagnostics.error("LocalServer.start failed: \(error.localizedDescription, privacy: .public)")
+                        settingsStore.settings.localServerEnabled = false
+                    }
                 } else {
                     server.stop()
                 }
@@ -1089,6 +1396,139 @@ struct SettingsView: View {
                             help: "Total assistant turns the calibrator scored."
                         )
                     }
+                }
+            }
+        }
+    }
+
+    // MARK: - Phase 2 (Agent Auto): Autonomy section
+    //
+    // Surfaces the global allowlists and per-task caps the L3 policy
+    // consults. Only the caps are editable here — allowlist editing is
+    // intentionally surfaced via the "approve once + remember" flow on
+    // each prompt rather than a free-form text field, because a bad host
+    // entry in a free-form field would silently widen the trust footprint.
+    // The merged-effective allowlist is shown for visibility (read-only).
+    @ViewBuilder
+    private var agentAutoSettingsSection: some View {
+        settingsSection("Autonomy (Agent Auto)") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Agent Auto (Level 3) auto-runs external actions only when their destination is on your allowlist AND the per-task caps are not exhausted. Policy-mutating tools (settings, autonomy, allowlists, credentials_write) always require approval.")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                // Allowlists — read-only summary.
+                Text("Allowlists (global)")
+                    .font(.system(size: 12, weight: .semibold))
+                let lists = settingsStore.settings.agentAutoAllowlists
+                allowlistRow(label: "Domains", items: lists.domains,
+                             empty: "No domains pre-approved. Every external fetch will ask.")
+                allowlistRow(label: "Tools", items: lists.tools,
+                             empty: "No tools pre-approved.")
+                allowlistRow(label: "Credentials", items: lists.credentials,
+                             empty: "No credentials pre-approved (safe default).")
+                let destLines: [String] = lists.destinations.keys.sorted().map { gw in
+                    "\(gw): \(lists.destinations[gw]?.joined(separator: ", ") ?? "")"
+                }
+                allowlistRow(label: "Destinations", items: destLines,
+                             empty: "No gateway recipients pre-approved.")
+
+                Divider()
+
+                // Caps — editable.
+                Text("Per-task caps")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("0 disables the cap. Defaults are deliberately conservative.")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+
+                Stepper(
+                    "Max tool calls: \(settingsStore.settings.agentAutoCaps.maxToolCalls)",
+                    value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxToolCalls },
+                        set: { settingsStore.settings.agentAutoCaps.maxToolCalls = max(0, $0) }
+                    ),
+                    in: 0...10_000,
+                    step: 10
+                )
+                Stepper(
+                    "Max external fetches: \(settingsStore.settings.agentAutoCaps.maxExternalFetches)",
+                    value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxExternalFetches },
+                        set: { settingsStore.settings.agentAutoCaps.maxExternalFetches = max(0, $0) }
+                    ),
+                    in: 0...10_000,
+                    step: 5
+                )
+                Stepper(
+                    "Max file deletes: \(settingsStore.settings.agentAutoCaps.maxFileDeletes)",
+                    value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxFileDeletes },
+                        set: { settingsStore.settings.agentAutoCaps.maxFileDeletes = max(0, $0) }
+                    ),
+                    in: 0...1_000,
+                    step: 1
+                )
+                Stepper(
+                    "Max changed files (ratchet): \(settingsStore.settings.agentAutoCaps.maxChangedFiles)",
+                    value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxChangedFiles },
+                        set: { settingsStore.settings.agentAutoCaps.maxChangedFiles = max(0, $0) }
+                    ),
+                    in: 0...10_000,
+                    step: 5
+                )
+                Stepper(
+                    "Max runtime (seconds): \(settingsStore.settings.agentAutoCaps.maxRuntimeSeconds)",
+                    value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxRuntimeSeconds },
+                        set: { settingsStore.settings.agentAutoCaps.maxRuntimeSeconds = max(0, $0) }
+                    ),
+                    in: 0...86_400,
+                    step: 60
+                )
+                HStack {
+                    Text("Max model cost (USD)")
+                    Spacer()
+                    TextField("", value: Binding(
+                        get: { settingsStore.settings.agentAutoCaps.maxModelCostUSD },
+                        set: { settingsStore.settings.agentAutoCaps.maxModelCostUSD = max(0, $0) }
+                    ), format: .number.precision(.fractionLength(2)))
+                    .frame(width: 80)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func allowlistRow(label: String, items: [String], empty: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 100, alignment: .leading)
+                if items.isEmpty {
+                    Text(empty)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    // Cap rendered text so a runaway allowlist can't blow up
+                    // the layout (the project guardrails anti-pattern #5).
+                    let joined = items.joined(separator: ", ")
+                    let capped = joined.count <= 256
+                        ? joined
+                        : String(joined.prefix(256)) + "…"
+                    Text(capped)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
         }
@@ -1457,14 +1897,37 @@ struct SettingsView: View {
 
         let preset = emailSelectedProvider
         let email = emailAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = emailPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        // BUG FIX (CRITICAL #2): do NOT trim the password. Leading or
+        // trailing whitespace can legitimately be part of a password
+        // (especially app-specific passwords that vendors print with
+        // surrounding spaces). Silently mangling the user's input means
+        // the stored Keychain copy never matches what they typed.
+        let password = emailPassword
 
         let config: EmailAccountConfig
         if preset == .custom {
+            let imapHost = emailCustomIMAPHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            let smtpHost = emailCustomSMTPHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            // BUG FIX (CRITICAL #2): refuse loopback / RFC 1918 / link-local /
+            // cloud-metadata custom hosts. A social-engineering attack telling
+            // the user to point "their" custom email server at an attacker-
+            // controlled host that resolves to a private IP would otherwise
+            // get the email tool to send authenticated IMAP/SMTP traffic into
+            // the user's LAN.
+            if let rejection = rejectedCustomEmailHost(imapHost, label: "IMAP") {
+                emailConnecting = false
+                emailStatusMessage = "Error: \(rejection)"
+                return
+            }
+            if let rejection = rejectedCustomEmailHost(smtpHost, label: "SMTP") {
+                emailConnecting = false
+                emailStatusMessage = "Error: \(rejection)"
+                return
+            }
             config = EmailAccountConfig(
-                imapHost: emailCustomIMAPHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                imapHost: imapHost,
                 imapPort: 993,
-                smtpHost: emailCustomSMTPHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                smtpHost: smtpHost,
                 smtpPort: 465, // SMTPS implicit TLS — STARTTLS on 587 isn't supported yet
                 username: email,
                 useTLS: true
@@ -1473,23 +1936,86 @@ struct SettingsView: View {
             config = preset.makeConfig(email: email)
         }
 
-        // Save password to Keychain
-        KeychainHelper.shared.saveAPIKey(password, for: "email_\(email)")
+        // BUG FIX (CRITICAL #2): verify the IMAP credentials against the
+        // configured host BEFORE writing to Keychain or flipping isConfigured.
+        // Previously the UI claimed "Connected" the moment the user clicked,
+        // regardless of whether the password was correct or even whether the
+        // server existed. That left the agent's email_* tools authenticated
+        // against unreachable / wrong-host endpoints, hammering rate limits
+        // and lockouts.
+        Task {
+            let probeResult = await probeIMAPCredentials(config: config, password: password)
+            await MainActor.run {
+                switch probeResult {
+                case .success:
+                    CredentialStore.shared.saveAPIKey(password, for: "email_\(email)")
+                    emailProvider?.updateConfig(config)
+                    settingsStore.settings.emailConfig = config
+                    settingsStore.save()
+                    emailConnecting = false
+                    emailStatusMessage = "Connected as \(email)"
+                    emailPassword = ""
+                case .failure(let error):
+                    emailConnecting = false
+                    emailStatusMessage = "Error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 
-        // Update provider and settings
-        emailProvider?.updateConfig(config)
-        settingsStore.settings.emailConfig = config
-        settingsStore.save()
+    /// Try an IMAP LOGIN against the configured host before persisting any
+    /// state. Returns `.success` only if connect + login both succeed; the
+    /// session is logged out before we return either way.
+    private func probeIMAPCredentials(config: EmailAccountConfig, password: String) async -> Result<Void, Error> {
+        guard let port = UInt16(exactly: config.imapPort), port > 0 else {
+            return .failure(NSError(domain: "EmailConnect", code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: "Invalid IMAP port \(config.imapPort)."]))
+        }
+        let client = IMAPClient(host: config.imapHost, port: port, useTLS: config.useTLS)
+        do {
+            try await client.connect()
+            try await client.login(username: config.username, password: password)
+            await client.logout()
+            return .success(())
+        } catch {
+            await client.logout()
+            return .failure(error)
+        }
+    }
 
-        emailConnecting = false
-        emailStatusMessage = "Connected as \(email)"
-        emailPassword = ""
+    /// Refuse private / loopback / link-local / cloud-metadata hostnames as
+    /// custom IMAP/SMTP endpoints. Mirrors the rejection list inside
+    /// `VMBrowserApp.validateURLForFetch` by piggybacking on the existing
+    /// validator: we synthesise an `https://<host>` URL and let the SSRF
+    /// preflight do the same range-checking it does for the agent's outbound
+    /// HTTP. Returns a user-facing error message when the host must be
+    /// rejected, nil when the host is acceptable.
+    private func rejectedCustomEmailHost(_ host: String, label: String) -> String? {
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            return "\(label) host is empty."
+        }
+        // RFC 6874-ish IPv6 literals are accepted by URL parser when bracketed.
+        let encoded = trimmed.contains(":") && !trimmed.hasPrefix("[")
+            ? "[\(trimmed)]"
+            : trimmed
+        guard let url = URL(string: "https://\(encoded)") else {
+            return "\(label) host is malformed."
+        }
+        do {
+            try VMBrowserApp.validateURLForFetch(url)
+            return nil
+        } catch let e as VMBrowserApp.BrowserURLError {
+            return "\(label) host rejected — \(e.localizedDescription)"
+        } catch {
+            return "\(label) host rejected — \(error.localizedDescription)"
+        }
     }
 
     private func disconnectEmail() {
         let username = emailProvider?.config.username ?? ""
         if !username.isEmpty {
-            KeychainHelper.shared.deleteAPIKey(for: "email_\(username)")
+            CredentialStore.shared.deleteAPIKey(for: "email_\(username)")
         }
         let emptyConfig = EmailAccountConfig()
         emailProvider?.updateConfig(emptyConfig)

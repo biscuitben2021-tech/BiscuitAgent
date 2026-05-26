@@ -60,7 +60,11 @@ final class MemoryExtractor {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return }
-        let short = line.count > 120 ? String(line.prefix(120)) + "…" : line
+        let capped = line.count > 120 ? String(line.prefix(120)) + "…" : line
+        let short = Redactor.scrubOrRedactSensitiveText(
+            capped,
+            replacement: "[REDACTED — possible secret in memory event]"
+        )
         let date = Self.dateFormatter.string(from: Date())
         let entry = "\(date): \(short)"
         try? await profileStore.appendMemory(entry, section: .events)
@@ -106,7 +110,7 @@ final class MemoryExtractor {
 
         Conversation transcript (multi-turn, oldest first):
 
-        \(trimmed)
+        \(Redactor.scrubSensitiveLines(trimmed, replacement: "[REDACTED — possible secret in compacted transcript]"))
 
         Extract any new facts as JSON.
         """
@@ -152,9 +156,9 @@ final class MemoryExtractor {
 
         New conversation turn:
 
-        USER: \(userText)
+        USER: \(Redactor.scrubOrRedactSensitiveText(userText, replacement: "[REDACTED — possible secret in user turn]"))
 
-        ASSISTANT: \(assistantText)
+        ASSISTANT: \(Redactor.scrubOrRedactSensitiveText(assistantText, replacement: "[REDACTED — possible secret in assistant turn]"))
 
         Extract any new facts as JSON.
         """
@@ -184,9 +188,14 @@ final class MemoryExtractor {
 
         guard let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            // Log a generous prefix so future parse failures are debuggable from Console.app
-            // instead of being a silent skip — historical bug: extractor went quiet for weeks.
-            BiscuitsLog.assistant.warning("MemoryExtractor: failed to parse JSON (first 500 chars): \(text.prefix(500), privacy: .public)")
+            // BUG FIX (HIGH): the raw LLM output was logged at `privacy: .public`,
+            // which leaks user-pasted secrets into the unified system log. The
+            // model's input interpolates raw `userText` and `assistantText`
+            // verbatim, and when JSON instructions break the model often echoes
+            // user-supplied tokens. Run the same canonical Redactor.scrub before
+            // logging to match every other persistence sink.
+            let safePrefix = Redactor.scrub(String(text.prefix(500)))
+            BiscuitsLog.assistant.warning("MemoryExtractor: failed to parse JSON (first 500 chars): \(safePrefix, privacy: .public)")
             return
         }
 
@@ -202,7 +211,10 @@ final class MemoryExtractor {
             guard let arr = json[key] as? [Any] else { continue }
             for item in arr {
                 guard let str = item as? String else { continue }
-                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = Redactor.scrubOrRedactSensitiveText(
+                    str.trimmingCharacters(in: .whitespacesAndNewlines),
+                    replacement: "[REDACTED — possible secret in extracted memory]"
+                )
                 guard !trimmed.isEmpty else { continue }
                 try? await profileStore.appendMemory(trimmed, section: section)
             }

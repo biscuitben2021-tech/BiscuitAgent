@@ -172,11 +172,16 @@ struct HealthCheckView: View {
             .font(.caption)
             .buttonStyle(.bordered)
         case .installAssets:
-            Button("Install") {
-                // TODO: VM asset download
-            }
-            .font(.caption)
-            .buttonStyle(.bordered)
+            // BUG FIX (MEDIUM): the previous "Install" button was a silent
+            // no-op TODO — the user clicked, nothing happened, no feedback.
+            // VM-asset download isn't implemented yet; disable the button
+            // and use a tooltip to explain so users know to use the
+            // out-of-band install instructions in the docs.
+            Button("Install") {}
+                .disabled(true)
+                .help("VM asset download isn't implemented yet. Install assets manually using the instructions in the Settings → Health docs.")
+                .font(.caption)
+                .buttonStyle(.bordered)
         case .retryBoot:
             Button("Retry") {
                 Task { await healthCheck.runAll() }

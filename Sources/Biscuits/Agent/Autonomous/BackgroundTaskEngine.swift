@@ -140,11 +140,19 @@ final class BackgroundTaskEngine: ObservableObject {
 
     // MARK: - Init
 
-    init(keepAlive: ProcessKeepAlive = ProcessKeepAlive()) {
+    init(keepAlive: ProcessKeepAlive = ProcessKeepAlive(), observeSystemState: Bool = true) {
         self.keepAlive = keepAlive
-        setupNotificationObservers()
-        pollPowerSource()
-        startPowerPollTimer()
+        if observeSystemState {
+            setupNotificationObservers()
+            pollPowerSource()
+            // Snapshot the initial app-active and external-display state so
+            // we don't rely on notifications to prime these values. Without
+            // this, `isAppActive` stays `true` and `hasExternalDisplay` stays
+            // `false` until the first notification arrives.
+            isAppActive = NSApplication.shared.isActive
+            detectExternalDisplay()
+            startPowerPollTimer()
+        }
     }
 
     deinit {
@@ -369,10 +377,18 @@ final class BackgroundTaskEngine: ObservableObject {
         return 100
     }
 
-    /// Detect whether an external display is connected.
+    /// Detect whether an external display is connected by checking whether
+    /// any active screen maps to a non-built-in display. NSScreen.screens.count > 1
+    /// is wrong in clamshell mode because the built-in panel drops out of the
+    /// list, leaving count == 1 even with an external monitor attached.
     private func detectExternalDisplay() {
         let screens = NSScreen.screens
-        hasExternalDisplay = screens.count > 1
+        hasExternalDisplay = screens.contains { screen in
+            guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+                return false
+            }
+            return CGDisplayIsBuiltin(screenNumber) == 0
+        }
     }
 
     // MARK: - Query Helpers

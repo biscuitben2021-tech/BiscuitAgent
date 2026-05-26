@@ -125,7 +125,21 @@ final class AutonomousAgentLoop: ObservableObject {
     /// auto-backtrack). Best-effort writes — losing a single lesson must
     /// never derail the loop. Wired by `AppCoordinator` post-init.
     weak var backtrackLessonsStore: BacktrackLessonsStore?
-    private var loopTask: Task<Void, Never>?
+    /// Phase 2 (Agent Auto): event store hook for task-control audit events.
+    /// Wired by `AppCoordinator`. Optional so unit tests can run without one.
+    /// Named distinctly from any other store the loop exposes so the
+    /// extension in `AgentAutoTaskControls.swift` can reach it without
+    /// shadowing.
+    weak var agentAutoEventStore: AgentEventStore?
+
+    /// Phase 2 (Agent Auto): append a fresh `AgentTask` to the queue from
+    /// the rerun control. Returns the new task. Lives on the loop because
+    /// `tasks` has a private setter — extensions can't mutate it.
+    func appendRerunTask(description: String) -> AgentTask {
+        let task = AgentTask(description: description)
+        tasks.append(task)
+        return task
+    }
 
     // Budget constraints
     private let maxErrorsPerTask = 3
@@ -169,6 +183,7 @@ final class AutonomousAgentLoop: ObservableObject {
     // decides and resolved by `approveBudgetOverride`/`rejectBudgetOverride`.
     @Published private(set) var pendingBudgetPause: (scope: String, current: Double, limit: Double)? = nil
     private var budgetDecisionContinuation: CheckedContinuation<ContinueDecision, Never>?
+    private var cancellationRequested: Bool = false
 
     init(assistantService: AssistantService,
          settingsStore: BiscuitsSettingsStore,
@@ -214,6 +229,7 @@ final class AutonomousAgentLoop: ObservableObject {
     ///   run. Persisted so a crash-and-resume can re-prime the LLM with full
     ///   context (independent of the planner-rewritten `overallGoal`).
     func start(goals: [String], overallGoal: String, originalRequest: String? = nil, conversation: inout Conversation) async {
+        cancellationRequested = false
         tasks = goals.map { AgentTask(description: $0) }
         currentTaskIndex = 0
         // Capture the run identity used by the persistence layer. These shadow
@@ -226,6 +242,25 @@ final class AutonomousAgentLoop: ObservableObject {
         self.conversationTitle = conversation.title
         self.totalErrorsUsed = 0
         self.runStartedAt = Date()
+
+        // Phase 2 (Agent Auto): open a task scope on the router so caps +
+        // counters persist across the per-subtask `assistantService.send`
+        // boundaries (each send opens its own begin/endTurnAutonomy
+        // cycle, which would otherwise zero the counters). The scope is
+        // closed on every exit path below.
+        let resolvedAutonomy = AutonomyResolver.resolve(
+            conversation: conversation,
+            project: nil,
+            settings: settingsStore.settings
+        )
+        if resolvedAutonomy == .agentAuto {
+            assistantService.toolRouter.beginAgentAutoTask(project: nil)
+        }
+        defer {
+            if resolvedAutonomy == .agentAuto {
+                assistantService.toolRouter.endAgentAutoTask()
+            }
+        }
 
         // Self-test harness gate. If the run looks like it's going to touch
         // code, run the baseline once before any task executes so the system
@@ -254,7 +289,11 @@ final class AutonomousAgentLoop: ObservableObject {
 
         for i in tasks.indices {
             guard state != .paused else { break }
-            try? Task.checkCancellation()
+            // CRITICAL: `try?` was swallowing CancellationError, so outer-task
+            // cancellation (window close, app teardown, chat-level abort) was
+            // ignored and the loop kept iterating. Honor cancellation by
+            // breaking out of the loop instead.
+            if Task.isCancelled || cancellationRequested { break }
 
             currentTaskIndex = i
             tasks[i].status = .inProgress
@@ -268,6 +307,11 @@ final class AutonomousAgentLoop: ObservableObject {
             persistSnapshot()
 
             let success = await executeTask(index: i, overallGoal: overallGoal, conversation: &conversation)
+
+            // If the user cancelled mid-task, skip success/failure bookkeeping
+            // entirely — cancel() already marked tasks as .skipped and set
+            // state = .idle. Writing .failed here would overwrite that.
+            if Task.isCancelled || cancellationRequested || state == .idle { break }
 
             if success {
                 tasks[i].status = .completed
@@ -303,6 +347,10 @@ final class AutonomousAgentLoop: ObservableObject {
             }
             persistSnapshot()
         }
+
+        // If the user cancelled, don't enter review/failure branches —
+        // cancel() already set state = .idle and cleared the snapshot.
+        guard !Task.isCancelled && !cancellationRequested else { return }
 
         // Review step if we completed all tasks
         if tasks.allSatisfy({ $0.status == .completed || $0.status == .skipped }) {
@@ -345,12 +393,39 @@ final class AutonomousAgentLoop: ObservableObject {
     /// Resume from paused state.
     func resume(conversation: inout Conversation) async {
         guard state == .paused else { return }
+        cancellationRequested = false
 
         let remaining = tasks.enumerated().filter { $0.element.status == .pending }
         guard !remaining.isEmpty else {
-            state = .completed
+            // Only mark .completed if no tasks failed — otherwise an
+            // all-failed run gets the success state.
+            let anyFailed = tasks.contains { $0.status == .failed }
+            if anyFailed {
+                let failedTasks = tasks.filter { $0.status == .failed }.map(\.description)
+                state = .failed("Failed tasks: \(failedTasks.joined(separator: ", "))")
+            } else {
+                state = .completed
+            }
             clearPersistedSnapshot()
             return
+        }
+
+        // Phase 2 (Agent Auto): re-open the task scope on resume so caps
+        // + counters keep accumulating across the resumed subtasks. The
+        // policy snapshot is rebuilt fresh — any settings edit while the
+        // task was paused now applies to the rest of the run.
+        let resolvedAutonomy = AutonomyResolver.resolve(
+            conversation: conversation,
+            project: nil,
+            settings: settingsStore.settings
+        )
+        if resolvedAutonomy == .agentAuto {
+            assistantService.toolRouter.beginAgentAutoTask(project: nil)
+        }
+        defer {
+            if resolvedAutonomy == .agentAuto {
+                assistantService.toolRouter.endAgentAutoTask()
+            }
         }
 
         let startIdx = remaining.first?.offset ?? 0
@@ -367,6 +442,7 @@ final class AutonomousAgentLoop: ObservableObject {
 
         for i in startIdx..<tasks.count where tasks[i].status == .pending {
             guard state != .paused else { break }
+            if Task.isCancelled || cancellationRequested { break }
 
             currentTaskIndex = i
             tasks[i].status = .inProgress
@@ -380,23 +456,58 @@ final class AutonomousAgentLoop: ObservableObject {
             persistSnapshot()
 
             let success = await executeTask(index: i, overallGoal: goal, conversation: &conversation)
-            tasks[i].status = success ? .completed : .failed
-            if !success { totalErrorsUsed += tasks[i].errorCount }
-            persistence?.updatePlanStep(atIndex: i, status: success ? .completed : .failed)
-            await planFileManager?.updateSubtask(
-                id: i + 1,
-                status: success ? .completed : .failed,
-                note: success ? tasks[i].result : "Failed after \(tasks[i].attempts) attempt(s)"
-            )
-            if let gid = goalIDForTaskIndex(i) {
-                goalStack.markStatus(id: gid, success ? .completed : .failed)
-                if success, let r = tasks[i].result { goalStack.setResult(id: gid, r) }
+
+            // If cancelled mid-task, skip bookkeeping — cancel() already
+            // marked tasks as .skipped.
+            if Task.isCancelled || cancellationRequested || state == .idle { break }
+
+            if success {
+                tasks[i].status = .completed
+                persistence?.updatePlanStep(atIndex: i, status: .completed)
+                await planFileManager?.updateSubtask(id: i + 1, status: .completed, note: tasks[i].result)
+                if let gid = goalIDForTaskIndex(i) {
+                    goalStack.markStatus(id: gid, .completed)
+                    if let r = tasks[i].result { goalStack.setResult(id: gid, r) }
+                }
+            } else {
+                tasks[i].status = .failed
+                totalErrorsUsed += tasks[i].errorCount
+                persistence?.updatePlanStep(atIndex: i, status: .failed)
+                await planFileManager?.updateSubtask(
+                    id: i + 1,
+                    status: .failed,
+                    note: "Failed after \(tasks[i].attempts) attempt(s)"
+                )
+                if let gid = goalIDForTaskIndex(i) {
+                    goalStack.markStatus(id: gid, .failed)
+                }
+
+                if totalErrorsUsed >= maxTotalErrors {
+                    state = .paused
+                    conversation.append(AssistantMessage(
+                        role: .system,
+                        text: "Autonomous execution paused: too many errors (\(totalErrorsUsed)). Review and resume or cancel."
+                    ))
+                    persistSnapshot()
+                    break
+                }
             }
             persistSnapshot()
         }
 
-        if tasks.allSatisfy({ $0.status == .completed || $0.status == .skipped || $0.status == .failed }) {
+        guard !Task.isCancelled && !cancellationRequested else { return }
+
+        if tasks.allSatisfy({ $0.status == .completed || $0.status == .skipped }) {
+            state = .reviewing
+            persistSnapshot()
+            await runReviewStep(overallGoal: goal, conversation: &conversation)
             state = .completed
+            clearPersistedSnapshot()
+            persistence?.clearPlan()
+            await planFileManager?.clear()
+        } else if state != .paused {
+            let failedTasks = tasks.filter { $0.status == .failed }.map(\.description)
+            state = .failed("Failed tasks: \(failedTasks.joined(separator: ", "))")
             clearPersistedSnapshot()
             persistence?.clearPlan()
             await planFileManager?.clear()
@@ -411,6 +522,7 @@ final class AutonomousAgentLoop: ObservableObject {
     /// `currentIndex`. The conversation is mutated in place exactly like a
     /// fresh `start(...)` so the caller can save it after.
     func resume(from snapshot: AutonomousLoopSnapshot, conversation: inout Conversation) async {
+        cancellationRequested = false
         // Rehydrate the in-memory state from disk. Use `rebuild` so the
         // persisted task UUIDs round-trip — TaskProgressView keys rows by id
         // and we don't want resume to look like a fresh plan.
@@ -527,6 +639,23 @@ final class AutonomousAgentLoop: ObservableObject {
             }
         }
 
+        // Phase 2 (Agent Auto): re-open the task scope on snapshot resume.
+        // The policy snapshot is fresh from settings — any change made
+        // since the crash now applies to the rest of the run.
+        let resolvedAutonomy = AutonomyResolver.resolve(
+            conversation: conversation,
+            project: nil,
+            settings: settingsStore.settings
+        )
+        if resolvedAutonomy == .agentAuto {
+            assistantService.toolRouter.beginAgentAutoTask(project: nil)
+        }
+        defer {
+            if resolvedAutonomy == .agentAuto {
+                assistantService.toolRouter.endAgentAutoTask()
+            }
+        }
+
         // Re-execute any task that was in flight (.inProgress at crash time)
         // plus everything still .pending. Completed/failed/skipped tasks are
         // left untouched. Uses the plan-refined `effectiveResumeIndex` so
@@ -534,7 +663,11 @@ final class AutonomousAgentLoop: ObservableObject {
         for i in effectiveResumeIndex..<tasks.count {
             guard tasks[i].status == .pending || tasks[i].status == .inProgress else { continue }
             guard state != .paused else { break }
-            try? Task.checkCancellation()
+            // CRITICAL: `try?` was swallowing CancellationError, so outer-task
+            // cancellation (window close, app teardown, chat-level abort) was
+            // ignored and the loop kept iterating. Honor cancellation by
+            // breaking out of the loop instead.
+            if Task.isCancelled || cancellationRequested { break }
 
             currentTaskIndex = i
             tasks[i].status = .inProgress
@@ -548,6 +681,7 @@ final class AutonomousAgentLoop: ObservableObject {
             persistSnapshot()
 
             let success = await executeTask(index: i, overallGoal: overallGoal, conversation: &conversation)
+            if Task.isCancelled || cancellationRequested || state == .idle { break }
             if success {
                 tasks[i].status = .completed
                 persistence?.updatePlanStep(atIndex: i, status: .completed)
@@ -581,6 +715,8 @@ final class AutonomousAgentLoop: ObservableObject {
             persistSnapshot()
         }
 
+        guard !Task.isCancelled && !cancellationRequested else { return }
+
         if tasks.allSatisfy({ $0.status == .completed || $0.status == .skipped }) {
             state = .reviewing
             persistSnapshot()
@@ -600,8 +736,12 @@ final class AutonomousAgentLoop: ObservableObject {
 
     /// Cancel all remaining tasks.
     func cancel() {
-        loopTask?.cancel()
-        loopTask = nil
+        cancellationRequested = true
+        // Phase 2 (Agent Auto): cancel-while-task-scope-open is a hard
+        // stop — close the scope so the next chat turn doesn't inherit
+        // stale counters. Idempotent on the router so this is safe even
+        // when no scope was open.
+        assistantService.toolRouter.endAgentAutoTask()
         // Resolve any parked self-critique decision so the awaiting task unblocks
         if let cont = continueDecisionContinuation {
             continueDecisionContinuation = nil
@@ -789,9 +929,19 @@ final class AutonomousAgentLoop: ObservableObject {
             do {
                 try await sendWithBudgetGate(prompt, conversation: &conversation)
 
-                // Check if the last response indicates an error
-                if let lastMsg = conversation.messages.last, lastMsg.role == .assistant {
-                    let hasToolErrors = conversation.messages.suffix(5).contains { msg in
+                // Find the last assistant message. We use last(where:) rather than
+                // .last because AssistantService appends a .system warning when the
+                // tool loop hits maxLoopsPerSend — in that case .last is .system, not
+                // .assistant, and the old guard `lastMsg.role == .assistant` would
+                // silently skip finalization on every attempt, producing a dead loop
+                // of maxErrorsPerTask × maxLoopsPerSend tool calls with no final reply.
+                if let lastMsg = conversation.messages.last(where: { $0.role == .assistant }) {
+                    // Scope the error scan to messages after the last assistant message
+                    // so we cover all tool results from the final iteration, not just
+                    // the nearest suffix(5) which can miss errors when the model called
+                    // many tools in one turn.
+                    let lastAssistantIdx = conversation.messages.lastIndex(where: { $0.role == .assistant }) ?? 0
+                    let hasToolErrors = conversation.messages[lastAssistantIdx...].contains { msg in
                         msg.role == .tool && (msg.toolResult?.isError == true)
                     }
 
@@ -823,8 +973,10 @@ final class AutonomousAgentLoop: ObservableObject {
                         """
                         try await sendWithBudgetGate(correctionPrompt, conversation: &conversation)
 
-                        // Check again after correction
-                        let stillHasErrors = conversation.messages.suffix(3).contains { msg in
+                        // Check again after correction — same wide window as the initial
+                        // check so a multi-tool correction attempt isn't missed.
+                        let corrLastIdx = conversation.messages.lastIndex(where: { $0.role == .assistant }) ?? 0
+                        let stillHasErrors = conversation.messages[corrLastIdx...].contains { msg in
                             msg.role == .tool && (msg.toolResult?.isError == true)
                         }
                         if !stillHasErrors {
@@ -1001,7 +1153,13 @@ final class AutonomousAgentLoop: ObservableObject {
         Please provide a brief summary of what was accomplished and any issues encountered.
         """
 
-        try? await sendWithBudgetGate(reviewPrompt, conversation: &conversation)
+        do {
+            try await sendWithBudgetGate(reviewPrompt, conversation: &conversation)
+        } catch is CancellationError {
+            return
+        } catch {
+            BiscuitsLog.assistant.warning("Review step send failed: \(error.localizedDescription)")
+        }
 
         // Final-pass self-critique on the overall outcome
         await runFinalCritiqueLoop(overallGoal: overallGoal, conversation: &conversation)
@@ -1027,7 +1185,9 @@ final class AutonomousAgentLoop: ObservableObject {
         let taskDescription = tasks[taskIndex].description
 
         while tasks[taskIndex].critiqueIterations < maxIters {
-            if Task.isCancelled { return true }
+            // Cancellation should NOT be treated as success — otherwise the
+            // caller marks the task `.completed` when the user actually cancelled.
+            if Task.isCancelled { return false }
             guard let assistantOutput = conversation.messages.last(where: { $0.role == .assistant })?.text,
                   !assistantOutput.isEmpty else { return true }
 
@@ -1115,7 +1275,17 @@ final class AutonomousAgentLoop: ObservableObject {
     /// entirely so no extra LLM calls or audit events are produced.
     private func runVerificationGate(taskIndex: Int, overallGoal: String, conversation: inout Conversation) async -> Bool {
         let strictness = settingsStore.settings.verificationStrictness
-        guard strictness != .off, let gate = verificationGate else { return true }
+        guard strictness != .off, let gate = verificationGate else {
+            // Phase 2: even when the chat-turn verification gate is `.off`,
+            // a Level-3 task must still pass the tightened final gate
+            // before transitioning to `.completed`. Run it now (no session
+            // → final gate flags `.missingVerifyCall` and we surface that
+            // to the user instead of silently completing).
+            return await runAgentAutoFinalGateIfNeeded(
+                taskIndex: taskIndex,
+                conversation: &conversation
+            )
+        }
         if conversation.privacy == .incognito || PrivacyRegistry.shared.isIncognito(conversation.id) {
             return true
         }
@@ -1125,7 +1295,9 @@ final class AutonomousAgentLoop: ObservableObject {
             scope: .autonomousTask(taskID: task.id, taskDescription: task.description),
             conversationID: conversationID
         )
-        defer { gate.endSession() }
+        // Defer is preserved at function exit; the L3 final gate is invoked
+        // inline before each `return` so the session is still active when
+        // it scans the gate state.
 
         let maxReminders = max(0, settingsStore.settings.maxVerificationReminders)
         // Reminder budget controls how many times we *re-prompt* the agent;
@@ -1133,11 +1305,21 @@ final class AutonomousAgentLoop: ObservableObject {
         // called verify_completion during normal execution.
         var remindersUsed = 0
         while true {
-            if Task.isCancelled { return true }
+            if Task.isCancelled {
+                gate.endSession()
+                // Cancellation is NOT success — returning true would mark the
+                // task `.completed` when the user explicitly cancelled.
+                return false
+            }
 
             // Already passed during normal execution — accept.
             if let last = gate.activeSession?.lastResult, last.overallPass {
-                return true
+                let l3OK = await runAgentAutoFinalGateIfNeeded(
+                    taskIndex: taskIndex,
+                    conversation: &conversation
+                )
+                gate.endSession()
+                return l3OK
             }
 
             // Out of reminders. Decide based on strictness.
@@ -1146,18 +1328,32 @@ final class AutonomousAgentLoop: ObservableObject {
                 logVerificationGiveUp(taskIndex: taskIndex, strictness: strictness, attemptCount: attemptCount)
                 switch strictness {
                 case .off:
+                    gate.endSession()
                     return true   // unreachable, guarded above
                 case .warn:
                     conversation.append(AssistantMessage(
                         role: .system,
                         text: "[Verification Gate] Warning: task '\(task.description)' completed without a passing verify_completion (\(attemptCount) attempt(s))."
                     ))
-                    return true
+                    let l3OK = await runAgentAutoFinalGateIfNeeded(
+                        taskIndex: taskIndex,
+                        conversation: &conversation
+                    )
+                    gate.endSession()
+                    return l3OK
                 case .enforce:
                     conversation.append(AssistantMessage(
                         role: .system,
                         text: "[Verification Gate] Task '\(task.description)' marked failed: verify_completion did not return overallPass=true after \(maxReminders) reminder(s)."
                     ))
+                    // L3 gate also runs in enforce mode so the audit log
+                    // captures the L3 misses alongside the verify-gate
+                    // failure. Return value is unused (we already failed).
+                    _ = await runAgentAutoFinalGateIfNeeded(
+                        taskIndex: taskIndex,
+                        conversation: &conversation
+                    )
+                    gate.endSession()
                     return false
                 }
             }
@@ -1173,14 +1369,73 @@ final class AutonomousAgentLoop: ObservableObject {
             do {
                 try await sendWithBudgetGate(prompt, conversation: &conversation)
             } catch is CancellationError {
+                gate.endSession()
                 return false
             } catch {
                 // Any other send failure: in warn mode let the task complete,
                 // in enforce mode treat as gate failure.
                 logVerificationGiveUp(taskIndex: taskIndex, strictness: strictness, attemptCount: gate.activeSession?.attemptCount ?? 0)
+                gate.endSession()
                 return strictness != .enforce
             }
         }
+    }
+
+    /// Phase 2: Level-3 tightened final gate. Runs only when effective
+    /// autonomy was `.agentAuto` for this turn. The verifier's session is
+    /// expected to still be active when this fires so the gate can scan
+    /// `lastResult.artifactsExist`. Returns true when the task is allowed
+    /// to transition to `.completed`; false flags any miss as a system
+    /// message and demands user action.
+    ///
+    /// If the gate misses, we surface the misses, mark the task failed,
+    /// and return false. The autonomous loop's existing failure handling
+    /// keeps the run paused / visible until the user decides.
+    private func runAgentAutoFinalGateIfNeeded(taskIndex: Int,
+                                               conversation: inout Conversation) async -> Bool {
+        // Only L3 gets the tightened gate. Check `agentAutoTaskScopeOpen`
+        // instead of `currentTurnAutonomyLevel` — the per-turn level is
+        // reset to `.defaultLevel` by `endTurnAutonomy` in
+        // AssistantService.send's defer, so by the time this gate runs
+        // the level has already been cleared. The task scope, on the
+        // other hand, stays open for the duration of the autonomous run.
+        guard assistantService.toolRouter.agentAutoTaskScopeOpen
+            else { return true }
+        guard let gate = verificationGate else { return true }
+        // Code-task heuristic: piggyback off the same keyword scan we use
+        // to prime the test harness. Avoids a separate classifier.
+        let codeHeuristic = messageMentionsCode(
+            tasks[taskIndex].description + " " + originalUserRequest
+        )
+        let result = await gate.runAgentAutoFinalGate(
+            eventStore: assistantService.eventStore,
+            bridge: gate.linuxBridge,
+            sessionStartedAt: runStartedAt,
+            codeTaskHeuristic: codeHeuristic
+        )
+        if result.passed { return true }
+        let body = result.misses.map { "  • \($0.description)" }.joined(separator: "\n")
+        conversation.append(AssistantMessage(
+            role: .system,
+            text: """
+            [Agent Auto Final Gate] Task '\(tasks[taskIndex].description)' cannot complete.
+            \(body)
+            Resolve each item above and re-run, or cancel the task.
+            """
+        ))
+        assistantService.eventStore?.log(AgentEvent(
+            type: .critique,
+            level: .userFacing,
+            toolName: "agent_auto_final_gate",
+            outputStatus: false,
+            errorCode: "AGENT_AUTO_GATE_FAILED",
+            metadata: [
+                "task_index": String(taskIndex),
+                "misses": result.misses.map(\.description).joined(separator: " | "),
+            ],
+            conversationID: conversationID?.uuidString
+        ))
+        return false
     }
 
     /// Records a single audit event when the gate stops trying. Separate from
@@ -1329,7 +1584,8 @@ final class AutonomousAgentLoop: ObservableObject {
     /// `.warn`, then unparks the loop so it can retry the failed send.
     func approveBudgetOverride() {
         if let cid = conversationID {
-            costGovernor?.acknowledgeOverride(conversationID: cid)
+            let scope = pendingBudgetPause?.scope ?? "this conversation"
+            costGovernor?.acknowledgeOverride(conversationID: cid, scope: scope)
         }
         guard let cont = budgetDecisionContinuation else { return }
         budgetDecisionContinuation = nil
@@ -1352,8 +1608,19 @@ final class AutonomousAgentLoop: ObservableObject {
     /// reject the loop is moved into `.paused` and a `CancellationError` is
     /// thrown so the caller can unwind exactly like a normal cancel.
     private func sendWithBudgetGate(_ prompt: String, conversation: inout Conversation) async throws {
+        var isRetry = false
         while true {
+            if Task.isCancelled || cancellationRequested { throw CancellationError() }
             do {
+                // On a budget-pause retry, remove the duplicate user message
+                // that the prior `send` appended before throwing .budgetPaused.
+                // Without this, every pause+approve cycle adds another copy of
+                // the prompt to the conversation.
+                if isRetry,
+                   let lastUser = conversation.messages.last(where: { $0.role == .user }),
+                   lastUser.text == prompt {
+                    conversation.messages.removeAll { $0.id == lastUser.id }
+                }
                 try await assistantService.send(userText: prompt, conversation: &conversation)
                 return
             } catch let err as AssistantServiceError {
@@ -1373,12 +1640,16 @@ final class AutonomousAgentLoop: ObservableObject {
 
                     let decision = await waitForBudgetDecision()
                     pendingBudgetPause = nil
+                    // Check cancellation before overwriting state — cancel()
+                    // may have already set state = .idle and cleared the snapshot.
+                    if Task.isCancelled || cancellationRequested { throw CancellationError() }
                     state = priorState
                     persistSnapshot()
 
                     switch decision {
                     case .refine:
                         // acknowledgeOverride was already called by approveBudgetOverride().
+                        isRetry = true
                         continue
                     case .stop:
                         state = .paused

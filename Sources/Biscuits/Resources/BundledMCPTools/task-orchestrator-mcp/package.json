@@ -1,0 +1,22 @@
+{
+  "name": "task-orchestrator-mcp",
+  "version": "1.0.0",
+  "description": "Durable task queue MCP server: schedule, track, retry, chain, fanout, cron. Agent is the executor; this server is the ledger.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "task-orchestrator-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.3.0",
+    "cron-parser": "^4.9.0"
+  },
+  "license": "MIT"
+}

@@ -1,108 +1,92 @@
 import XCTest
 @testable import Biscuits
 
-/// Tests for the request complexity classifier and task token budget classifier.
-/// These classifiers gate how much prompt / how many tools get sent per turn,
-/// so false negatives (a trivial query getting classified as complex) waste
-/// tokens, and false positives (a complex query classified as trivial) cripple
-/// the model's ability to use tools.
-@MainActor
+/// Tests for `ComplexityClassifier` — the per-turn classifier that
+/// drives the SystemPromptBuilder's context budget.
+///
+/// Current behaviour: `.trivial` is no longer returned (the regression
+/// where soul.md / memories.md silently got dropped on borderline-
+/// trivial messages caused identity drift). Autonomous mode →
+/// `.complex`; everything else → `.standard`.
 final class ComplexityClassifierTests: XCTestCase {
 
-    // MARK: - TaskTokenBudget.classify
-
-    func testTrivialShortGreeting() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "hi"), .trivial)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "hello"), .trivial)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "thanks"), .trivial)
-    }
-
-    func testTrivialSimpleQuestion() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "what is 2+2"), .trivial)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "who is the president"), .trivial)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "what is the weather"), .trivial)
-    }
-
-    func testNotTrivialInAutonomousMode() {
-        // Autonomous mode bumps everything to .complex
-        XCTAssertEqual(TaskTokenBudget.classify(message: "hi", autonomousMode: true), .complex)
-    }
-
-    func testDevopsKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "set up the CI/CD pipeline"), .devops)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "write a Dockerfile for this"), .devops)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "deploy to production"), .devops)
-    }
-
-    func testResearchKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "deep research on Swift concurrency patterns and their trade-offs"), .research)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "do a comparison of React vs Vue vs Svelte"), .research)
-    }
-
-    func testProjectKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "build a full-stack app with auth and payments"), .project)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "create an app from scratch"), .project)
-    }
-
-    func testComplexKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "refactor the entire authentication module"), .complex)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "overhaul the database layer"), .complex)
-    }
-
-    func testHardKeywords() {
-        // "build a full" matches project markers before "api endpoint" hits hard,
-        // so use a message that only triggers hard markers.
-        XCTAssertEqual(TaskTokenBudget.classify(message: "create a REST API endpoint with tests"), .hard)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "debug this GraphQL resolver issue"), .hard)
-    }
-
-    func testMediumKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "update the blog post template across files in the project"), .medium)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "write a report summarizing this quarter's analysis of sales"), .medium)
-    }
-
-    func testEasyKeywords() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: "write a quick script to rename files in a directory"), .easy)
-        XCTAssertEqual(TaskTokenBudget.classify(message: "write a single function to validate emails"), .easy)
-    }
-
-    func testLongMessageWithoutMarkersDefaultsToMedium() {
-        // Messages with 25+ words but no specific keyword markers fall to the
-        // default bucket: .medium (non-autonomous) or .complex (autonomous).
-        let long = "I want you to please help me understand the general reasoning behind the various approaches taken and discussed in the documentation and let me know your thoughts on what works well"
-        let wordCount = long.split(whereSeparator: { $0.isWhitespace }).count
-        XCTAssertGreaterThanOrEqual(wordCount, 25)
-        XCTAssertEqual(TaskTokenBudget.classify(message: long), .medium)
-    }
-
-    func testLongMessageInAutonomousModeIsComplex() {
-        let long = "I want you to please help me understand the general reasoning behind the various approaches taken and discussed in the documentation and let me know your thoughts on what works well"
-        XCTAssertEqual(TaskTokenBudget.classify(message: long, autonomousMode: true), .complex)
-    }
-
-    func testEmptyMessageIsEasy() {
-        XCTAssertEqual(TaskTokenBudget.classify(message: ""), .easy)
-    }
-
-    // MARK: - Token Budget Limits (all unlimited)
-
-    func testAllTaskLimitsAreUnlimited() {
-        let budget = TaskTokenBudget()
-        for (_, limit) in budget.taskLimits {
-            XCTAssertEqual(limit, 0, "All task token limits should be 0 (unlimited)")
+    func testNonAutonomousAlwaysStandard() {
+        let conv = Conversation()
+        // Wide variety of message shapes — none should land at .trivial
+        // because the .trivial path was removed.
+        let cases: [String] = [
+            "hi",
+            "what time is it",
+            "thanks!",
+            "ok",
+            "Can you read the file at /home/foo and tell me what it contains?",
+            ""
+        ]
+        for msg in cases {
+            let result = ComplexityClassifier.classify(
+                userMessage: msg, conversation: conv, autonomousMode: false
+            )
+            XCTAssertEqual(result, .standard,
+                "non-autonomous turn for '\(msg)' should be .standard; got \(result)")
         }
     }
 
-    func testMonthlyLimitIsUnlimited() {
-        let budget = TaskTokenBudget()
-        XCTAssertEqual(budget.monthlyLimit, 0, "Monthly token limit should be 0 (unlimited)")
+    func testAutonomousModeAlwaysComplex() {
+        let conv = Conversation()
+        let result = ComplexityClassifier.classify(
+            userMessage: "hi", conversation: conv, autonomousMode: true
+        )
+        XCTAssertEqual(result, .complex,
+            "autonomous mode must classify as .complex regardless of message")
     }
 
-    func testPreflightAlwaysOKWithUnlimitedLimits() {
-        let budget = TaskTokenBudget()
-        budget.beginTask(complexity: .trivial)
-        XCTAssertEqual(budget.preflightCheck(), .ok)
-        budget.recordUsage(tokens: 1_000_000)
-        XCTAssertEqual(budget.preflightCheck(), .ok, "Should still be .ok since limit is 0 (unlimited)")
+    func testRecentToolCallNamesCollectsFromLastNTurns() {
+        let m1 = AssistantMessage(
+            role: .assistant, text: "",
+            toolCalls: [ToolCall(id: "a", name: "files_read", arguments: [:])]
+        )
+        let m2 = AssistantMessage(role: .user, text: "follow-up")
+        let m3 = AssistantMessage(
+            role: .assistant, text: "",
+            toolCalls: [
+                ToolCall(id: "b", name: "files_write", arguments: [:]),
+                ToolCall(id: "c", name: "terminal_run", arguments: [:])
+            ]
+        )
+        let conv = Conversation(messages: [m1, m2, m3])
+        let names = ComplexityClassifier.recentToolCallNames(in: conv, lookback: 4)
+        XCTAssertEqual(names, Set(["files_read", "files_write", "terminal_run"]))
+    }
+
+    func testRecentToolCallNamesRespectsLookback() {
+        // 6 messages, 3 with tool calls. Lookback of 2 captures only the
+        // last two messages — so only the tool calls in those messages.
+        let toolMsg = { (name: String) in
+            AssistantMessage(
+                role: .assistant, text: "",
+                toolCalls: [ToolCall(id: name, name: name, arguments: [:])]
+            )
+        }
+        let messages: [AssistantMessage] = [
+            toolMsg("first_tool"),
+            AssistantMessage(role: .user, text: "x"),
+            toolMsg("second_tool"),
+            AssistantMessage(role: .user, text: "y"),
+            AssistantMessage(role: .user, text: "z"),
+            toolMsg("third_tool")
+        ]
+        let conv = Conversation(messages: messages)
+        // Lookback 2: messages 4..5. Only `third_tool` has tool calls.
+        let names = ComplexityClassifier.recentToolCallNames(in: conv, lookback: 2)
+        XCTAssertEqual(names, Set(["third_tool"]))
+    }
+
+    func testRecentToolCallNamesEmptyWhenNoToolCalls() {
+        let conv = Conversation(messages: [
+            AssistantMessage(role: .user, text: "hi"),
+            AssistantMessage(role: .assistant, text: "hello")
+        ])
+        let names = ComplexityClassifier.recentToolCallNames(in: conv)
+        XCTAssertTrue(names.isEmpty)
     }
 }

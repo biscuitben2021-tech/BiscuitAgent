@@ -48,9 +48,31 @@ actor SMTPClient {
             useImplicitTLS = useTLS
         }
 
-        let params: NWParameters = useImplicitTLS ? .tls : .tcp
+        // BUG FIX: pin minimum TLS version to 1.2 instead of relying on
+        // Network.framework's default, which could theoretically negotiate
+        // TLS 1.0/1.1 under a downgrade attack.
+        let params: NWParameters
+        if useImplicitTLS {
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_set_min_tls_protocol_version(
+                tlsOptions.securityProtocolOptions, .TLSv12
+            )
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            params = .tcp
+        }
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
         self.connection = conn
+
+        EgressLog.shared.recordConnection(
+            host: host,
+            port: Int(port),
+            scheme: useImplicitTLS ? "smtps" : "smtp",
+            method: "SMTP-CONNECT",
+            tool: "send_email",
+            conversationID: nil,
+            risk: .email
+        )
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let once = OnceResumeContinuation(cont)
@@ -61,6 +83,10 @@ actor SMTPClient {
                 // .cancelled can fire after .ready (e.g. when quit() cancels the connection),
                 // so only resume if we haven't already — the once guard makes this a no-op then.
                 case .cancelled: once.resume(throwing: SMTPError.notConnected)
+                // BUG FIX: treat .waiting as a hard failure instead of silently
+                // swallowing it. Without this, connect() hangs indefinitely when
+                // DNS/TCP stalls (NWConnection stays in .waiting for minutes).
+                case .waiting(let err): once.resume(throwing: err)
                 default: break
                 }
             }
@@ -107,6 +133,11 @@ actor SMTPClient {
     }
 
     func authLogin(username: String, password: String) async throws {
+        // BUG FIX: refuse to send credentials over a plaintext connection.
+        // Base64 is not encryption — credentials would be visible on the wire.
+        guard useTLS else {
+            throw SMTPError.authFailed
+        }
         let resp1 = try await send("AUTH LOGIN")
         guard resp1.hasPrefix("334") else { throw SMTPError.authFailed }
 
@@ -119,12 +150,16 @@ actor SMTPClient {
         guard resp3.hasPrefix("235") else { throw SMTPError.authFailed }
     }
 
-    /// Validate that an email address is a safe addr-spec: no CRLF, no `>`,
-    /// and matches a basic `local@domain` structure per RFC 5321.
-    private static func validateEmailAddress(_ addr: String) throws {
+    /// Validate that an email address is a safe addr-spec: no CRLF, no
+    /// `<`/`>`, and matches a basic `local@domain` structure per RFC 5321.
+    /// Internal so the curl-based Outlook path in `EmailTool` can reuse the
+    /// same envelope-injection defense the actor-based send path uses.
+    internal static func validateEmailAddress(_ addr: String) throws {
         let trimmed = addr.trimmingCharacters(in: .whitespaces)
-        // Reject CRLF, `>`, and null bytes — these enable command injection.
-        let forbidden: [Character] = ["\r", "\n", ">", "\0"]
+        // Reject CRLF, `<`, `>`, and null bytes — these enable envelope
+        // / header injection in `MAIL FROM:<...>` and `RCPT TO:<...>`.
+        // (Fix for M3 — `<` was previously permitted.)
+        let forbidden: [Character] = ["\r", "\n", "<", ">", "\0"]
         for ch in forbidden {
             if trimmed.contains(ch) {
                 throw SMTPError.sendFailed("Invalid character in email address: \(trimmed)")
@@ -150,14 +185,24 @@ actor SMTPClient {
     /// Dot-stuff an email body per RFC 5321 section 4.5.2: lines starting
     /// with a period get an extra period prepended so the SMTP server does
     /// not interpret them as the end-of-data marker.
+    ///
+    /// Also normalises line endings to CRLF — RFC 5321 §2.3.7 requires every
+    /// line of the DATA payload to end with CRLF. Agents that compose bodies
+    /// with bare LF (LF-only source strings, string interpolation, markdown
+    /// output) would otherwise produce a non-conformant message that strict
+    /// servers reject or silently mangle.
     private static func dotStuffBody(_ body: String) -> String {
-        body.split(separator: "\n", omittingEmptySubsequences: false)
+        // Strip any existing \r so mixed line endings (LF + CRLF) normalise
+        // to a single LF-separated representation before we re-emit CRLF.
+        let normalized = body.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized.split(separator: "\n", omittingEmptySubsequences: false)
             .map { line in
                 let s = String(line)
                 // Lines that start with "." need an extra "." prepended
                 return s.hasPrefix(".") ? "." + s : s
             }
-            .joined(separator: "\n")
+            .joined(separator: "\r\n")
     }
 
     func sendEmail(from: String, to: [String], subject: String, body: String, cc: [String] = [], bcc: [String] = []) async throws {
@@ -210,41 +255,121 @@ actor SMTPClient {
 
     // MARK: - Private
 
+    /// Send timeout — guards against stalled TCP writes where the completion
+    /// handler never fires (peer never ACKs, send window full).
+    private static let sendTimeoutSeconds: TimeInterval = 30
+
     private func send(_ command: String) async throws -> String {
         guard let conn = connection else { throw SMTPError.notConnected }
         let line = command.hasSuffix("\r\n") ? command : "\(command)\r\n"
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: Data(line.utf8), completion: .contentProcessed { err in
-                if let err { cont.resume(throwing: err) }
-                else { cont.resume() }
-            })
+        // BUG FIX: race the send against a timeout so a stalled TCP write
+        // cannot hang the actor indefinitely.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    conn.send(content: Data(line.utf8), completion: .contentProcessed { err in
+                        if let err { cont.resume(throwing: err) }
+                        else { cont.resume() }
+                    })
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(Self.sendTimeoutSeconds * 1_000_000_000))
+                throw SMTPError.timeout
+            }
+            // Wait for whichever finishes first; cancel the other.
+            _ = try await group.next()
+            group.cancelAll()
         }
 
         return try await readLine()
     }
 
+    /// Read from the socket until the accumulated buffer contains a full
+    /// SMTP reply — i.e. a line whose status code is followed by a space
+    /// (per RFC 5321 §4.2.1, a continuation line uses `-`, the final line
+    /// uses ` `). EHLO capability replies are routinely split across TCP
+    /// segments; a single `receive` would only return the first line and
+    /// silently drop the rest. (Fix for H4.)
     private func readLine() async throws -> String {
         guard let conn = connection else { throw SMTPError.notConnected }
+        var buffer = ""
+        let deadlineInterval: TimeInterval = 30
 
-        return try await withCheckedThrowingContinuation { cont in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, err in
-                if let err { cont.resume(throwing: err); return }
-                if let data, let str = String(data: data, encoding: .utf8) {
-                    cont.resume(returning: str.trimmingCharacters(in: .whitespacesAndNewlines))
-                } else if let data, !data.isEmpty {
-                    // Server sent non-UTF8 data — throw a descriptive error
-                    // instead of returning an empty string that confuses callers.
-                    cont.resume(throwing: SMTPError.sendFailed(
-                        "Server sent \(data.count) bytes of non-UTF8 data"
-                    ))
-                } else {
-                    cont.resume(throwing: SMTPError.sendFailed(
-                        "Server sent empty response"
-                    ))
+        while true {
+            // BUG FIX: race each receive against a deadline task so a stalled
+            // connection (no data, no error) cannot hang the actor forever.
+            // The deadline task cancels the connection, which causes the
+            // receive completion to fire with an error.
+            let chunk: String = try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask {
+                    try await withCheckedThrowingContinuation { cont in
+                        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, err in
+                            if let err { cont.resume(throwing: err); return }
+                            if let data, let str = String(data: data, encoding: .utf8) {
+                                cont.resume(returning: str)
+                            } else if let data, !data.isEmpty {
+                                cont.resume(throwing: SMTPError.sendFailed(
+                                    "Server sent \(data.count) bytes of non-UTF8 data"
+                                ))
+                            } else {
+                                cont.resume(throwing: SMTPError.sendFailed(
+                                    "Server sent empty response"
+                                ))
+                            }
+                        }
+                    }
                 }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(deadlineInterval * 1_000_000_000))
+                    conn.cancel()
+                    throw SMTPError.timeout
+                }
+                let result = try await group.next()!
+                group.cancelAll()
+                return result
+            }
+
+            buffer += chunk
+
+            // Scan complete CRLF-terminated lines in the buffer. The final
+            // line of a multi-line reply has a space after the 3-digit code
+            // (e.g., `250 OK`); continuation lines use `-` (`250-AUTH ...`).
+            if isCompleteSMTPReply(buffer) {
+                return buffer.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
+    }
+
+    /// True when `buffer` ends with a terminal SMTP reply line — i.e. the
+    /// last complete CRLF-terminated line has a space as its 4th character.
+    private func isCompleteSMTPReply(_ buffer: String) -> Bool {
+        // Split on CRLF; a complete reply must have at least one terminated
+        // line whose 4th character is ' ' (status-code<space>).
+        let lines = buffer.components(separatedBy: "\r\n")
+        // Only consider lines that actually ended with CRLF — i.e. every
+        // element except the last (which is text after the final CRLF, or
+        // "" if the buffer ends in CRLF).
+        let completedCount = lines.count - 1
+        guard completedCount > 0 else { return false }
+        for i in 0..<completedCount {
+            let line = lines[i]
+            // A valid SMTP reply starts with a 3-digit code. The 4th byte
+            // is either ' ' (final) or '-' (continuation). We stop only on
+            // a final line.
+            if line.count >= 4 {
+                let idx = line.index(line.startIndex, offsetBy: 3)
+                if line[idx] == " " {
+                    return true
+                }
+            } else if !line.isEmpty {
+                // Malformed / short line — don't block forever, treat as
+                // terminal.
+                return true
+            }
+        }
+        return false
     }
 }
 

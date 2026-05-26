@@ -8,7 +8,13 @@ struct RecordingHUDView: View {
     @ObservedObject var speech: SpeechToTextService
     let onStop: () -> Void
 
-    @State private var pulse: CGFloat = 1.0
+    // BUG FIX (the project guardrails anti-pattern #3): the original implementation
+    // drove a `pulse` scale via `withAnimation(.repeatForever)` started in
+    // `.onAppear` with no matching teardown. `.repeatForever` is sticky in
+    // SwiftUI — it leaks across view-identity reuse and keeps the main
+    // thread busy long after the HUD logically goes away. The HUD's
+    // pulsing was decorative, not informational, so the scale animation is
+    // removed entirely.
     @State private var startedAt: Date = Date()
     @State private var now: Date = Date()
     @State private var lastKind: HUDKind? = nil
@@ -78,13 +84,9 @@ struct RecordingHUDView: View {
                 .stroke(kind.strokeColor, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-        .scaleEffect(pulse)
         .onAppear {
             startedAt = Date()
             lastKind = kind
-            withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
-                pulse = 1.025
-            }
         }
         .onReceive(timer) { date in
             now = date
@@ -174,7 +176,7 @@ struct RecordingHUDView: View {
             switch self {
             case .recording: return Color.red.opacity(0.35)
             case .error: return Color.red.opacity(0.45)
-            default: return Color(hex: "#C89B3C").opacity(0.35)
+            default: return DesignSystem.accent.opacity(0.35)
             }
         }
 
@@ -197,59 +199,56 @@ struct RecordingHUDView: View {
 }
 
 // MARK: - Waveform bars
+//
+// BUG FIX (the project guardrails anti-pattern #3): the previous implementation drove a
+// `TimelineView(.animation(minimumInterval: 1/30))` + `Canvas` per HUD
+// mount. This HUD coexists with the entire chat LazyVStack — running a
+// 30 FPS draw loop alongside an in-flight assistant stream is the exact
+// load profile anti-pattern #3 forbids. The bars are now five static
+// SwiftUI primitives with fixed amplitudes; the HUD's title/subtitle text
+// already tells the user that recording is active.
 
 private struct WaveformBars: View {
     let active: Bool
 
+    // Fixed amplitude profile that visually reads as a waveform without
+    // the cost of a continuous animation loop. Five bars ascending then
+    // descending so the centre stays prominent.
+    private static let amplitudes: [CGFloat] = [0.45, 0.85, 0.65, 0.95, 0.55]
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            Canvas { context, size in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let barCount = 5
-                let barWidth = size.width / CGFloat(barCount * 2 - 1)
-                let centerY = size.height / 2
-                for i in 0..<barCount {
-                    let phase = Double(i) * 0.6
-                    let amplitude: CGFloat
-                    if active {
-                        amplitude = CGFloat((sin(t * 6.0 + phase) + 1.0) / 2.0) * 0.85 + 0.15
-                    } else {
-                        amplitude = 0.2
-                    }
-                    let h = size.height * amplitude
-                    let x = CGFloat(i) * barWidth * 2
-                    let rect = CGRect(x: x, y: centerY - h / 2, width: barWidth, height: h)
-                    let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
-                    context.fill(path, with: .color(Color.red.opacity(0.85)))
+        GeometryReader { geo in
+            let size = geo.size
+            let barWidth = size.width / CGFloat(WaveformBars.amplitudes.count * 2 - 1)
+            HStack(alignment: .center, spacing: barWidth) {
+                ForEach(Array(WaveformBars.amplitudes.enumerated()), id: \.offset) { _, amp in
+                    let amplitude = active ? amp : 0.2
+                    Capsule()
+                        .fill(Color.red.opacity(0.85))
+                        .frame(width: barWidth, height: size.height * amplitude)
                 }
             }
+            .frame(width: size.width, height: size.height)
         }
     }
 }
 
 // MARK: - Loading dots
+//
+// BUG FIX (the project guardrails anti-pattern #3): previously a 30 FPS Canvas with a
+// `sin`-driven pulse per dot. Replaced by a single SwiftUI `ProgressView`
+// (the platform spinner has lifecycle-correct semantics and is the
+// canonical "we're working" affordance). Three primitives, no Canvas.
 
 private struct LoadingDots: View {
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            Canvas { context, size in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                let dotCount = 3
-                let dotRadius = min(size.width, size.height) * 0.14
-                let spacing = (size.width - dotRadius * 2) / CGFloat(dotCount - 1)
-                let centerY = size.height / 2
-                let gold = Color(hex: "#C89B3C")
-                for i in 0..<dotCount {
-                    let phase = Double(i) * 0.45
-                    let scale = 0.55 + 0.45 * CGFloat((sin(t * 4.0 + phase) + 1.0) / 2.0)
-                    let r = dotRadius * scale
-                    let cx = dotRadius + CGFloat(i) * spacing
-                    let rect = CGRect(x: cx - r, y: centerY - r, width: r * 2, height: r * 2)
-                    let path = Path(ellipseIn: rect)
-                    context.fill(path, with: .color(gold.opacity(0.45 + 0.55 * Double(scale))))
-                }
-            }
-        }
+        // `ProgressView()` with a small control size + accent tint reads
+        // as a tight indeterminate spinner and stops automatically when
+        // the view disappears — no leaked `.repeatForever` animations.
+        ProgressView()
+            .controlSize(.small)
+            .progressViewStyle(.circular)
+            .tint(DesignSystem.accent)
     }
 }
 

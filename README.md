@@ -1,152 +1,109 @@
 # Biscuits
 
-> Your AI agent with a full virtual workspace. Connect any LLM, give it a sandboxed Linux VM, and let it work.
+> A native macOS agent workspace. Connect an LLM, choose a workspace folder, and let the agent work with files, terminal sessions, browser tools, databases, notes, and project automation inside a contained environment.
 
-**Just want the app?** Download it at [biscuitagent.com](https://biscuitagent.com)
+Biscuits is a SwiftUI macOS app for running an AI agent against a real working folder. On first launch, you choose or create a workspace. The agent's readable and writable surface is contained to that workspace, with credentials separated behind an explicit unlock flow.
 
----
+## Highlights
 
-Biscuits is a native macOS app that gives any large language model a complete virtual computer to work in. Instead of chatting back and forth about what to do, the agent opens files, runs terminal commands, browses the web, writes code, manages databases, sends emails, and more -- all inside an isolated Linux VM you can watch in real time. When it finishes, you review the results and merge them back to your real filesystem. Think of it as giving your AI a desk, a terminal, and the keys to get things done.
+- **Native workspace shell**: chat, desktop-style app windows, file browser, code editor, terminal sessions, previews, notes, package manager, and database tools.
+- **Workspace containment**: symlink-safe path checks, sandbox-aware file access, and a dedicated credentials vault.
+- **Permissioned tools**: tool calls route through a permission matrix, approval inbox, shadow plans, and branch review flows.
+- **LLM provider support**: OpenAI-compatible endpoints, OpenAI, Anthropic, Google, DeepSeek, Ollama, LM Studio, OpenRouter, and local model workflows.
+- **Agent workflows**: planning, multi-session work, task routines, evals, memory stores, skill retrieval, self-checking, and verification gates.
+- **Integrations**: MCP tools, browser automation, Slack, Discord, Telegram, WhatsApp, email, calendar, Git forge tools, and local host-control actions.
 
-## What Makes Biscuits Different
+## Repository Layout
 
-- **Virtual desktop with windowed apps** -- The agent works inside a real VM with a visual desktop metaphor (dock, windows, file manager, code editor, browser, terminal). You see exactly what it sees.
-- **Shadow mode** -- Preview every action the agent wants to take before it executes. Full undo via workspace branching if anything goes wrong.
-- **Workspace branching** -- Git-like branch/merge flow between the VM and your real files. The agent works on a branch; you review the diff and merge.
-- **Multi-platform gateway** -- Chat with your agent from Telegram, Slack, Discord, or WhatsApp. Same agent, any device.
-- **Self-learning loop** -- The agent discovers reusable skills from its own work, validates them, and evolves them over time. It gets better the more you use it.
-- **40+ built-in tools** -- Files, terminal, browser, database, email, calendar, code editor, notes, web search, package manager, and more.
-- **Any LLM provider** -- Anthropic, OpenAI, Google, DeepSeek, Ollama, LM Studio, OpenRouter, or any OpenAI-compatible endpoint. Swap models mid-conversation.
+```text
+Package.swift              Swift package manifest
+build.sh                   Local app bundle build script
+Sources/Biscuits/          macOS app and agent runtime
+Sources/BiscuitsEvals/     eval case schemas and loaders
+Tests/BiscuitsTests/       unit and integration tests
+Resources/                 app Info.plist, entitlements, icon, VM build recipe
+Scripts/                   build, bundle, and VM artifact helper scripts
+```
 
-## Features
+Generated build outputs, local app bundles, credentials, local VM images, editor state, and assistant/workflow notes are intentionally ignored.
 
-| Category | Capabilities |
-|----------|-------------|
-| **Workspace** | File manager, code editor with syntax highlighting, notes app, image viewer, terminal with tabs & ANSI colors, package manager, database browser |
-| **Agent** | Task planning with goal stacks, parallel sub-agents (fast mode), context compaction, cost-aware budgeting, automatic retries, structured output repair |
-| **Browser** | Full HTTP browser with SSRF protection, search, page reading, link extraction, history, back navigation |
-| **Terminal** | Persistent shell sessions, ANSI color support, command blocks, fullscreen mode, CLI tool auto-discovery, split panes |
-| **Communication** | SMTP email sending, IMAP inbox reading, calendar integration (EventKit) |
-| **Intelligence** | Self-learning skill loop (detect, author, validate, retrieve, evolve, monitor), anti-hallucination grounding, uncertainty calibration, self-critique, verification gate |
-| **Security** | 4-tier permission matrix, shadow mode, VM sandbox, workspace branching, Keychain storage, encrypted settings (AES-256-GCM), VM network firewall |
-| **Integrations** | MCP server/client, custom HTTP tools, plugin system, Claude Code integration, device pairing via Bonjour |
-| **Gateway** | Telegram (long-polling), Discord (Gateway WebSocket), Slack (Socket Mode), WhatsApp (Meta Cloud API), web client with streaming |
-| **Autonomous** | Background task engine, scheduled tasks (cron/daily/weekly/interval), daemon mode with Unix socket transport, sleep/wake awareness |
+## Requirements
 
-## Download
+- macOS 13 Ventura or newer
+- Apple Silicon Mac for the local Linux VM path
+- Xcode 15 or newer
+- Swift 5.9 or newer
+- Optional: Docker or OrbStack to rebuild the bundled Linux VM image set
 
-**The easiest way to use Biscuits is to download the app directly:**
+## Build
 
-**[biscuitagent.com](https://biscuitagent.com)**
-
-The .app is self-contained -- VM images, resources, and everything you need is bundled. Just download, open, connect your LLM provider, and start working.
-
-## Build from Source
-
-### Prerequisites
-
-- macOS 13.0+ (Ventura or later)
-- Xcode 15+ with Swift 5.9
-- An LLM API key (Anthropic, OpenAI, Google, DeepSeek, or local via Ollama/LM Studio)
-
-### VM Images
-
-Biscuits runs a lightweight Linux VM using Apple's Virtualization framework. You need two files:
-
-- `vmlinuz` -- Linux kernel image (arm64)
-- `rootfs.img` -- Root filesystem image (Alpine Linux recommended)
-
-Place both in `~/Library/Application Support/Biscuits/v2/LinuxVM/`. The build script will bundle them into the .app automatically.
-
-To build your own from Alpine Linux:
-
-1. Download the Alpine Linux mini root filesystem from [alpinelinux.org/downloads](https://alpinelinux.org/downloads/) (select `aarch64` for Apple Silicon)
-2. Extract it into a raw disk image (`dd`, `qemu-img`, or similar)
-3. Install a kernel package (`linux-virt`) inside the image to get `vmlinuz`
-4. Copy both files to the path above
-
-### Build & Run
+Build the Swift package:
 
 ```bash
-git clone https://github.com/user/biscuits.git
-cd biscuits
-swift build
+swift build --product Biscuits
+```
+
+Build and refresh a local `Biscuits.app` bundle:
+
+```bash
 ./build.sh
 open Biscuits.app
 ```
 
-### Configuration
+Run the eval CLI through the same binary:
 
-1. Launch the app
-2. Select your LLM provider (Anthropic, OpenAI, Google, DeepSeek, Ollama, LM Studio, etc.)
-3. Enter your API key (or select a local model)
-4. The agent's virtual workspace boots automatically
-
-## Architecture
-
-```
-+----------------------------------------------------------+
-|                    BiscuitsApp (SwiftUI)                  |
-|  AppCoordinator (wires all subsystems at launch)         |
-+----------------------------------------------------------+
-        |              |              |              |
-  +----------+  +----------+  +----------+  +----------+
-  | Chat/UI  |  | Agent    |  | VM       |  | Integra- |
-  | Layer    |  | Infra    |  | Layer    |  | tions    |
-  +----------+  +----------+  +----------+  +----------+
-  |ChatViewModel|TaskPlanner|  |VMState   |  |Gateway   |
-  |AssistantSvc |GoalStack  |  |LinuxBridge| |LocalServer|
-  |StreamParser |SkillEngine|  |VMFileSystem||PluginMgr |
-  |ContextCompac|CollabMgr  |  |VM*Apps   |  |Email/Cal |
-  +----------+  +----------+  +----------+  +----------+
+```bash
+./build.sh eval
 ```
 
-MVVM with a coordinator pattern. `AppCoordinator` initializes 60+ subsystems at launch. `VMState` is the single source of truth for the virtual workspace. The agent loop in `AssistantService` runs a message-tool-message cycle (up to 15 iterations per turn), dispatching tool calls through `AssistantToolRouter` to VM app providers backed by a real Linux VM.
+## Linux VM Images
 
-## Platform Gateway
+Large Linux VM boot artifacts are not committed to this public repository. `build.sh` will bundle them when all three files exist under `Resources/LinuxVM/`:
 
-Access your Biscuits agent from any messaging platform:
+- `rootfs.img`
+- `vmlinuz-extracted.bin`
+- `initramfs-virt`
 
-- **Telegram** -- Long-polling with backpressure control
-- **Discord** -- Gateway WebSocket (heartbeat, resume, message create)
-- **Slack** -- Socket Mode with signature verification
-- **WhatsApp** -- Meta Cloud API with HMAC-SHA256 webhook verification
-- **Web** -- Built-in HTTPS + WebSocket server with pairing, streaming, and a modern web client
+If they are missing, the app still builds. At runtime, Biscuits can use a complete image set from:
 
-Enable adapters in Settings, add your bot tokens, and chat with your agent from anywhere.
+```text
+~/Library/Application Support/Biscuits/v2/LinuxVM/
+```
 
-## Security
+To build a self-contained app bundle, generate the artifacts locally before running `./build.sh`:
 
-Biscuits is built with defense in depth:
+```bash
+./Scripts/build-alpine-rootfs.sh --update-sha
+./Scripts/fetch-alpine-arm64.sh
+./build.sh
+```
 
-- **VM sandbox** -- All agent work happens inside an isolated Linux VM
-- **Permission matrix** -- Four tiers (auto, confirm, restricted, blocked) control what the agent can do
-- **Shadow mode** -- Preview every action before execution
-- **Workspace branching** -- Agent writes go to a branch; you review and merge
-- **Keychain storage** -- API keys in macOS Keychain, never in plaintext
-- **Encrypted settings** -- Sensitive fields encrypted at rest (AES-256-GCM)
-- **Network firewall** -- iptables rules inside the VM restrict outbound traffic
-- **Command blocklist** -- Defense-in-depth terminal blocklist (catches `bash -c` wrappers)
-- **SSRF protection** -- Browser blocks private IPs, IPv6 loopback, decimal/octal notation, DNS rebinding
+The root filesystem and initramfs build path uses the recipe in `Resources/LinuxVM-Dockerfile/`. The fetch script downloads and verifies the pinned Alpine kernel, then extracts `vmlinuz-extracted.bin`. Artifact hashes are pinned in `build.sh`.
 
-## Contributing
+## Configuration
 
-Contributions are welcome. To get started:
+1. Launch Biscuits.
+2. Choose or create a workspace folder.
+3. Select an LLM provider and model.
+4. Add API keys or OAuth credentials when prompted.
+5. Start a chat or open the workspace tools.
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/my-feature`)
-3. Make your changes and ensure `swift build` passes clean
-4. Submit a pull request with a clear description
+Credentials are stored separately from the agent workspace and require an explicit unlock before agent-readable access.
 
-Please follow existing conventions: `@MainActor` for UI types, Swift actors for I/O, `BiscuitsLog.<category>` for logging, tool providers implementing `VMAppToolProvider`.
+## Testing
+
+Run the full test suite:
+
+```bash
+swift test
+```
+
+Run a focused test by name:
+
+```bash
+swift test --filter PermissionMatrixTests
+```
 
 ## License
 
-Licensed under the [Business Source License 1.1](LICENSE).
-
-- **Licensor:** Benjamin Yu
-- **Additional Use Grant:** Personal, educational, and non-commercial use only. No reselling or redistribution for monetary compensation.
-- **Change Date:** April 15, 2030
-- **Change License:** GPL v2.0 or later
-
-After the Change Date, the code becomes available under the GPL. See [LICENSE](LICENSE) for full terms.
+Licensed under the [Business Source License 1.1](LICENSE). Personal, educational, and non-commercial use is permitted under the additional use grant. See `LICENSE` for the full terms.

@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Backtrack Lessons Store
 //
@@ -57,8 +60,19 @@ final class BacktrackLessonsStore: ObservableObject {
     /// Append a single lesson. Best-effort: write errors are logged and
     /// swallowed because the loop must keep running even if the disk is
     /// full or the file is locked.
-    func appendLesson(category: String, body: String) {
-        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    ///
+    /// When `conversationTouchedCredentials` is true the body may contain
+    /// paraphrased credential material — replace the raw text with a
+    /// redaction placeholder so secrets don't leak into the long-lived
+    /// `lessons.md` file (and from there into SkillEvolver prompts).
+    func appendLesson(category: String, body: String, conversationTouchedCredentials: Bool = false) {
+        let sanitized: String
+        if conversationTouchedCredentials {
+            sanitized = "[REDACTED — credentials-gated tool output paraphrased into backtrack reason]"
+        } else {
+            sanitized = body
+        }
+        let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let lesson = Lesson(
             id: UUID(),
@@ -167,8 +181,17 @@ final class BacktrackLessonsStore: ObservableObject {
             ## Lessons
 
             """
+            // TOCTOU guard (drift from fix #91 pattern): each lesson `line`
+            // is an LLM-paraphrased rule-of-thumb extracted from a failed
+            // tool trace — frequently references URL paths, tool args, and
+            // error text the agent observed, any of which can contain
+            // credentials pulled from upstream tool output. Narrow the seed
+            // write to 0600.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             do {
                 try (header + line).write(to: fileURL, atomically: true, encoding: .utf8)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             } catch {
                 BiscuitsLog.storage.error("BacktrackLessonsStore.seed failed: \(error.localizedDescription)")
             }

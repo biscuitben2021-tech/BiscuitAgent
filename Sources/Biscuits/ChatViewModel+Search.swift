@@ -18,11 +18,24 @@ extension ChatViewModel {
             guard let self else { return }
             let hits = await self.conversationStore.search(query: q, limit: 50)
             await MainActor.run {
-                // Drop the result if the user has since typed past it — keeps
-                // the sidebar consistent with whatever's in the search field.
-                guard self.searchQuery.trimmedBiscuitsValue == q else { return }
-                self.searchResults = hits
-                self.isSearching = false
+                // BUG FIX: also clear `isSearching` on the "user typed past
+                // this query" path. Without this, a fast typist who outruns
+                // the in-flight query leaves `isSearching = true` forever
+                // (the spinner never disappears) because the guard below
+                // skipped BOTH writes. Now we always clear isSearching once
+                // the in-flight query for the *current* field text resolves;
+                // a stale result still skips the searchResults write.
+                let currentMatches = self.searchQuery.trimmedBiscuitsValue == q
+                if currentMatches {
+                    self.searchResults = hits
+                    self.isSearching = false
+                } else if self.searchQuery.trimmedBiscuitsValue.isEmpty {
+                    // User cleared the field while the query was in flight —
+                    // drop the spinner so the sidebar is consistent.
+                    self.isSearching = false
+                }
+                // Otherwise: user typed a newer query; the next runSearch()
+                // call will manage `isSearching` for that one.
             }
         }
     }

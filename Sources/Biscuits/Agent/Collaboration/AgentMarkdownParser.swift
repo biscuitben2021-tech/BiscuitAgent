@@ -128,10 +128,16 @@ enum AgentMarkdownParser {
         // Remove emoji prefixes for matching
         let cleaned = header.unicodeScalars.filter { !$0.properties.isEmojiPresentation && !$0.properties.isEmoji }.map(String.init).joined().trimmingCharacters(in: .whitespaces).lowercased()
 
-        if cleaned.contains("identity") || cleaned.contains("memory") { return "identity" }
+        // Order matters: more specific patterns before general ones to avoid
+        // collisions (e.g. "Learning & Memory" vs "Your Identity & Memory").
+        if cleaned.contains("identity") { return "identity" }
+        if cleaned.contains("learning") && cleaned.contains("memory") { return "learning" }
+        if cleaned.contains("memory") { return "identity" }
         if cleaned.contains("core mission") || cleaned.contains("mission") { return "mission" }
         if cleaned.contains("critical rules") || cleaned.contains("rules") { return "rules" }
-        if cleaned.contains("communication") || cleaned.contains("style") { return "communication" }
+        if cleaned.contains("communication") && !cleaned.contains("style") { return "communication" }
+        if cleaned.contains("layout") && cleaned.contains("style") { return "communication" }
+        if cleaned.contains("style") { return "communication" }
         if cleaned.contains("deliverable") { return "deliverables" }
         if cleaned.contains("workflow") { return "workflow" }
         if cleaned.contains("success") || cleaned.contains("metric") { return "metrics" }

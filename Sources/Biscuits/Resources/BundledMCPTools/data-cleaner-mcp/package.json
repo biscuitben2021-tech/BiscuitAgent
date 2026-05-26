@@ -1,0 +1,24 @@
+{
+  "name": "data-cleaner-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for tabular data cleaning: schema inference, type coercion, fuzzy dedup, outlier detection, missing-value imputation, string normalization, validation against a rule DSL, row/column profiling, and format auto-repair for CSV/JSONL/XLSX.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "data-cleaner-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "csv-parse": "^5.5.6",
+    "csv-stringify": "^6.5.1",
+    "exceljs": "^4.4.0",
+    "fast-levenshtein": "^3.0.0"
+  },
+  "license": "MIT"
+}

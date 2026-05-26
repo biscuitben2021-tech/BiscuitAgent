@@ -9,6 +9,20 @@ import GRDB
 actor PlatformSessionStore {
     private let database: AgentDatabase
 
+    /// Shared formatter that preserves fractional seconds so a round-trip of
+    /// `Date()` survives with sub-second precision. The default
+    /// `ISO8601DateFormatter()` strips fractional seconds, which would tie
+    /// every `INSERT ON CONFLICT DO UPDATE` on a busy connection to the
+    /// same second-precision string — making `ORDER BY last_active DESC`
+    /// tie-break arbitrarily on rapid back-to-back messages. The
+    /// `.withFractionalSeconds` option encodes milliseconds, which is
+    /// enough granularity to stably order high-traffic gateway sessions.
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
     init(database: AgentDatabase) {
         self.database = database
     }
@@ -29,6 +43,7 @@ actor PlatformSessionStore {
     /// Link a platform user to a conversation. Updates if already linked.
     func link(platform: String, userID: String, conversationID: UUID, displayName: String? = nil) throws {
         try database.dbPool.write { db in
+            let now = Self.isoFormatter.string(from: Date())
             try db.execute(sql: """
                 INSERT INTO platform_sessions (platform, platform_user_id, conversation_id, user_display_name, created_at, last_active)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -39,8 +54,8 @@ actor PlatformSessionStore {
                 """, arguments: [
                     platform, userID, conversationID.uuidString,
                     displayName,
-                    ISO8601DateFormatter().string(from: Date()),
-                    ISO8601DateFormatter().string(from: Date())
+                    now,
+                    now
                 ])
         }
     }
@@ -50,7 +65,7 @@ actor PlatformSessionStore {
         try database.dbPool.write { db in
             try db.execute(sql: """
                 UPDATE platform_sessions SET last_active = ? WHERE platform = ? AND platform_user_id = ?
-                """, arguments: [ISO8601DateFormatter().string(from: Date()), platform, userID])
+                """, arguments: [Self.isoFormatter.string(from: Date()), platform, userID])
         }
     }
 
@@ -100,8 +115,19 @@ struct PlatformSession: Equatable {
         self.conversationID = convID
         self.userDisplayName = row["user_display_name"]
 
-        let formatter = ISO8601DateFormatter()
-        self.createdAt = (row["created_at"] as? String).flatMap(formatter.date(from:)) ?? Date()
-        self.lastActive = (row["last_active"] as? String).flatMap(formatter.date(from:)) ?? Date()
+        // Parse with fractional-seconds first (new format), fall back to
+        // second-precision (legacy rows written before the precision fix).
+        // Both formatters must agree on `.withInternetDateTime`; the
+        // fractional one additionally tolerates millisecond suffixes.
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+
+        func parse(_ s: String?) -> Date? {
+            guard let s else { return nil }
+            return withFractional.date(from: s) ?? plain.date(from: s)
+        }
+        self.createdAt = parse(row["created_at"] as? String) ?? Date()
+        self.lastActive = parse(row["last_active"] as? String) ?? Date()
     }
 }

@@ -31,21 +31,40 @@ extension ChatViewModel {
     /// Restore a previously compacted segment back into the live conversation.
     /// Wired to the "Restore" button inside the compaction banner's expand sheet.
     func restoreCompactedSegment(_ segment: CompactedSegment) {
-        guard var conv = activeConversation else { return }
+        guard let activeSnapshot = activeConversation else { return }
         let compactor = assistantService.contextCompactor
-        Task { [weak self] in
+        let convID = activeSnapshot.id
+        Task { [weak self, initialConv = activeSnapshot] in
             guard let self, let compactor else { return }
+            var conv = initialConv
             let restored = await compactor.restore(segmentID: segment.id, in: &conv)
             await MainActor.run {
                 if restored {
-                    self.activeConversation = conv
+                    // Re-check that the user is still viewing this conversation
+                    // before clobbering activeConversation — they may have
+                    // navigated away during the async restore.
+                    if self.activeConversation?.id == convID {
+                        self.activeConversation = conv
+                    }
                     self.inspectingCompactedSegment = nil
-                    // Recompute session token total now that the verbatim turns
-                    // are back in the conversation.
                     self.assistantService.recomputeSessionTokens(from: conv)
                 }
             }
-            try? await self.conversationStore.save(conv)
+            // BUG FIX (HIGH): only save when restore actually succeeded, and
+            // re-read the LATEST activeConversation so we don't overwrite
+            // in-flight streaming messages with a stale click-time snapshot.
+            if restored {
+                // Merge restored compactedHistory into whatever the live
+                // conversation currently holds (which may have new messages
+                // appended by streaming since the restore started).
+                let toSave: Conversation
+                if let live = self.activeConversation, live.id == convID {
+                    toSave = live
+                } else {
+                    toSave = conv
+                }
+                try? await self.conversationStore.save(toSave)
+            }
         }
     }
 }

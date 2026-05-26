@@ -72,30 +72,51 @@ final class ModelDiscoveryService: ObservableObject {
 
     // MARK: - API Model Discovery
 
-    /// Fetch available models from the running local provider.
-    func fetchModels(provider: ModelProvider, baseURL: String) async {
-        guard provider.isLocal else { return }
+    /// Fetch available models from the configured provider — both local providers
+    /// (Ollama, LM Studio) and cloud providers (OpenAI, Anthropic, DeepSeek, Google
+    /// Gemini, OpenRouter, Custom). Each provider has its own auth + endpoint shape.
+    func fetchModels(provider: ModelProvider, baseURL: String, credential: String = "") async {
+        // .none has nothing to discover.
+        guard provider != .none else { return }
         guard !apiModels.isLoading else { return }
+
+        // Reject empty base URL early so we never produce `https:///v1/models`-style URLs.
+        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: " /"))
+        guard !trimmed.isEmpty else {
+            apiModels = .error("No base URL configured for \(provider.title)")
+            return
+        }
 
         apiModels = .loading
 
         do {
             let models: [DiscoveredModel]
-            if provider == .ollama {
-                models = try await fetchOllamaModels(baseURL: baseURL)
-            } else {
-                models = try await fetchOpenAICompatibleModels(baseURL: baseURL, source: .lmStudioAPI)
+            switch provider {
+            case .ollama:
+                models = try await fetchOllamaModels(baseURL: trimmed)
+            case .lmStudio:
+                models = try await fetchOpenAICompatibleModels(baseURL: trimmed, source: .lmStudioAPI, bearer: nil)
+            case .openAI, .deepseek, .openRouter, .custom:
+                let bearer = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+                models = try await fetchOpenAICompatibleModels(baseURL: trimmed, source: .lmStudioAPI, bearer: bearer.isEmpty ? nil : bearer)
+            case .anthropic:
+                models = try await fetchAnthropicModels(baseURL: trimmed, apiKey: credential.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .google:
+                models = try await fetchGoogleModels(baseURL: trimmed, credential: credential.trimmingCharacters(in: .whitespacesAndNewlines))
+            case .none:
+                return
             }
 
             if models.isEmpty {
-                apiModels = .error("No models loaded — start \(provider.title) and load a model")
+                let hint = provider.isLocal ? "start \(provider.title) and load a model" : "check your API key"
+                apiModels = .error("No models available — \(hint)")
             } else {
                 apiModels = .loaded(models)
             }
             lastAPIRefresh = Date()
         } catch let error as URLError where error.code == .cannotConnectToHost || error.code == .timedOut {
-            apiModels = .error("Cannot connect to \(provider.title) at \(baseURL)")
-            BiscuitsLog.models.warning("Model discovery failed: \(provider.title) not reachable at \(baseURL)")
+            apiModels = .error("Cannot connect to \(provider.title) at \(trimmed)")
+            BiscuitsLog.models.warning("Model discovery failed: \(provider.title) not reachable at \(trimmed)")
         } catch {
             apiModels = .error("Failed to fetch models: \(error.localizedDescription)")
             BiscuitsLog.models.error("Model discovery error: \(error.localizedDescription)")
@@ -103,24 +124,28 @@ final class ModelDiscoveryService: ObservableObject {
     }
 
     /// Debounced fetch — skips if last refresh was < 30s ago.
-    func refreshIfNeeded(provider: ModelProvider, baseURL: String) async {
+    func refreshIfNeeded(provider: ModelProvider, baseURL: String, credential: String = "") async {
         if let last = lastAPIRefresh, Date().timeIntervalSince(last) < Self.refreshDebounce {
             return
         }
-        await fetchModels(provider: provider, baseURL: baseURL)
+        await fetchModels(provider: provider, baseURL: baseURL, credential: credential)
     }
 
-    // MARK: - OpenAI-Compatible API (LM Studio, custom)
+    // MARK: - OpenAI-Compatible API (LM Studio, custom, OpenAI, DeepSeek, OpenRouter)
 
     /// GET /v1/models → {"data": [{"id": "model-name", ...}]}
-    private func fetchOpenAICompatibleModels(baseURL: String, source: DiscoveredModel.Source) async throws -> [DiscoveredModel] {
+    /// `bearer` is the API key for cloud providers; nil for local (LM Studio).
+    private func fetchOpenAICompatibleModels(baseURL: String, source: DiscoveredModel.Source, bearer: String?) async throws -> [DiscoveredModel] {
         let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(base)/v1/models") else {
             throw URLError(.badURL)
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 5
+        request.timeoutInterval = 8
+        if let bearer, !bearer.isEmpty {
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        }
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResp = response as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
@@ -134,9 +159,6 @@ final class ModelDiscoveryService: ObservableObject {
 
         return dataArray.compactMap { entry -> DiscoveredModel? in
             guard let id = entry["id"] as? String else { return nil }
-            let displayName = id
-                .replacingOccurrences(of: "/", with: " / ")
-                .replacingOccurrences(of: "-", with: " ")
             return DiscoveredModel(
                 id: id,
                 displayName: id, // keep raw ID as display for clarity
@@ -145,6 +167,73 @@ final class ModelDiscoveryService: ObservableObject {
                 parameterSize: nil,
                 filePath: nil
             )
+        }.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
+    }
+
+    /// Anthropic: GET /v1/models with `x-api-key` + `anthropic-version` headers.
+    /// Response: `{"data": [{"id": "claude-...", "display_name": "..."}], "has_more": false, ...}`
+    private func fetchAnthropicModels(baseURL: String, apiKey: String) async throws -> [DiscoveredModel] {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/models") else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        if !apiKey.isEmpty {
+            request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        }
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let httpResp = response as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dataArray = json["data"] as? [[String: Any]] else {
+            return []
+        }
+        return dataArray.compactMap { entry -> DiscoveredModel? in
+            guard let id = entry["id"] as? String else { return nil }
+            let display = (entry["display_name"] as? String) ?? id
+            return DiscoveredModel(id: id, displayName: display, source: .lmStudioAPI, sizeBytes: nil, parameterSize: nil, filePath: nil)
+        }.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
+    }
+
+    /// Google Gemini: GET /v1beta/models with `x-goog-api-key` (or Bearer for OAuth).
+    /// Response: `{"models": [{"name": "models/gemini-2.0-flash", ...}]}`.
+    /// The `models/` prefix must be stripped before storing as `resolvedModelName`.
+    private func fetchGoogleModels(baseURL: String, credential: String) async throws -> [DiscoveredModel] {
+        let base = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1beta/models") else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        if !credential.isEmpty {
+            // If the credential looks like a JWT-ish bearer (starts with `ya29.` or contains a `.`),
+            // assume OAuth; otherwise treat as a raw API key.
+            if credential.hasPrefix("ya29.") || credential.contains(".") {
+                request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            } else {
+                request.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+            }
+        }
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let httpResp = response as? HTTPURLResponse, (200..<300).contains(httpResp.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = json["models"] as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { entry -> DiscoveredModel? in
+            guard let rawName = entry["name"] as? String else { return nil }
+            // Strip `models/` prefix so the ID matches what we send in subsequent requests.
+            let id = rawName.hasPrefix("models/") ? String(rawName.dropFirst("models/".count)) : rawName
+            // Filter to models that actually support generateContent.
+            if let methods = entry["supportedGenerationMethods"] as? [String],
+               !methods.contains("generateContent") {
+                return nil
+            }
+            let display = (entry["displayName"] as? String) ?? id
+            return DiscoveredModel(id: id, displayName: display, source: .lmStudioAPI, sizeBytes: nil, parameterSize: nil, filePath: nil)
         }.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
     }
 

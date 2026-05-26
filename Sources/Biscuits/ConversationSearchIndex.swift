@@ -36,17 +36,31 @@ struct SearchHit: Identifiable, Equatable {
 actor ConversationSearchIndex {
     static let shared = ConversationSearchIndex()
 
-    private let dbPath: String
-    private let conversationsDir: URL
+    private let explicitDBPath: String?
+    private let explicitConversationsDir: URL?
     private var dbPool: DatabasePool?
     private var hasBuilt = false
 
+    /// Lazy-resolved. Re-evaluates every access so a singleton constructed
+    /// BEFORE workspace adoption doesn't stay pinned to the pre-adoption
+    /// Application Support fallback for the rest of the session.
+    /// Companion to the same fix in `ConversationStore`.
+    private var conversationsDir: URL {
+        if let explicitConversationsDir { return explicitConversationsDir }
+        return BiscuitsStorage.directory(named: "v2/Conversations")
+    }
+
+    private var dbPath: String {
+        if let explicitDBPath { return explicitDBPath }
+        return conversationsDir.appendingPathComponent("search.db").path
+    }
+
     init(
         dbPath: String? = nil,
-        conversationsDir: URL = BiscuitsStorage.directory(named: "v2/Conversations")
+        conversationsDir: URL? = nil
     ) {
-        self.dbPath = dbPath ?? conversationsDir.appendingPathComponent("search.db").path
-        self.conversationsDir = conversationsDir
+        self.explicitDBPath = dbPath
+        self.explicitConversationsDir = conversationsDir
     }
 
     // MARK: - Lazy database setup
@@ -217,11 +231,68 @@ actor ConversationSearchIndex {
     private static func insertMessages(_ conv: Conversation, into db: Database) throws {
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        // Build toolCallID -> tool name map (mirrors ConversationExporter
+        // fix #99). FTS5 indexes message text searchable forever — a
+        // tool-role message whose body is the decrypted output of
+        // `credentials_read` / `credentials_write` / `history_read` would
+        // otherwise sit at `~/Library/Application Support/Biscuits/v2/
+        // Conversations/search.db` as plaintext, queryable by anyone in
+        // the user's session via the search UI or any process with read
+        // access to the db file. Strictly worse than the ReplayStore
+        // leaks fixes #98/#99 closed because FTS5 is queryable. Same
+        // defence pattern as ConversationExporter.scrubSensitiveContent.
+        var toolNameByCallID: [String: String] = [:]
+        for m in conv.messages {
+            for call in m.toolCalls ?? [] {
+                toolNameByCallID[call.id] = call.name
+            }
+        }
+        let conversationTouchedCredentials: Bool = conv.messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                AssistantToolRouter.isCredentialsGatedTool(call.name)
+            }
+        }
+
+        // Scrub the conversation title — auto-generated titles can contain
+        // user-pasted API keys (e.g. "Help me debug sk-ant-api03-...").
+        let scrubbedTitle = Redactor.scrub(conv.title)
+
         for msg in conv.messages {
-            let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Skip empty bodies — they're either tool stubs the user can't read
             // or system markers, and they only pollute results.
             guard !text.isEmpty else { continue }
+
+            // Always run the canonical token-scrub pass FIRST, regardless of
+            // whether the conversation touched credentials. This catches modern
+            // token shapes (sk-ant-..., ghp_..., eyJ..., etc.) that the keyword
+            // list below does NOT match. Mirrors ConversationExporter.scrubSensitiveContent.
+            text = Redactor.scrub(text)
+
+            // Tool-role redaction: if the result came from a credentials-gated
+            // tool, replace the body with a placeholder so the indexed bytes
+            // are inert. Also catches orphan tool-results whose originating
+            // assistant message was pruned by ContextCompactor — if we can't
+            // resolve the tool name, defense-in-depth says redact.
+            if msg.role == .tool,
+               let callID = msg.toolResult?.toolCallID {
+                let toolName = toolNameByCallID[callID]
+                if toolName == nil || AssistantToolRouter.isCredentialsGatedTool(toolName!) {
+                    text = "[REDACTED — credentials-gated tool output]"
+                }
+            } else if conversationTouchedCredentials, msg.role == .assistant {
+                // Assistant-role echo redaction: the model often paraphrases
+                // a just-decrypted secret in the next NL reply ("I'll use
+                // sk-proj-... to call the API"). Replace whole-text on any
+                // sensitive hit. Conservative — false positives only redact
+                // assistant text that LOOKS like a secret.
+                text = Redactor.scrubOrRedactSensitiveText(
+                    text,
+                    replacement: "[REDACTED — assistant text echoed after credentials-gated tool call]"
+                )
+            }
+
             try db.execute(sql: """
                 INSERT INTO conversations_fts
                     (conversation_id, message_id, role, title, content, timestamp)
@@ -230,7 +301,7 @@ actor ConversationSearchIndex {
                     conv.id.uuidString,
                     msg.id.uuidString,
                     msg.role.rawValue,
-                    conv.title,
+                    scrubbedTitle,
                     text,
                     isoFormatter.string(from: msg.timestamp)
                 ])

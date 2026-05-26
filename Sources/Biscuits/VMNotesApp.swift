@@ -65,7 +65,22 @@ final class VMNotesApp: VMApp, ObservableObject {
             case "notes_create":
                 guard let name = call.arguments["name"]?.stringValue,
                       let content = call.arguments["content"]?.stringValue else { return err(id, "Missing name/content") }
-                let path = "\(docsDir)/\(name)"
+                // Validate the filename: strictly basenames, no slashes,
+                // no `..` segments, and no leading dot. Prevents the
+                // LLM (or prompt-injected tool output) from writing to
+                // arbitrary locations like `../../../root/.ssh/authorized_keys`
+                // or `/etc/passwd`. (Fix for H5.)
+                guard Self.isValidNotesFilename(name) else {
+                    return err(id, "Invalid document name: '\(name)'. Names must not contain slashes, '..', or a leading dot; allowed characters are letters, digits, spaces, and .-_")
+                }
+                // Task 1 (April 2026): new documents land in
+                // `/root/Workspace/Downloads/` by default. Existing
+                // documents (the user re-runs notes_create on a name
+                // that already lives in `docsDir`) stay in place.
+                let downloadsPath = VMFilesApp.downloadsVMPath(filename: name)
+                let legacyPath = "\(docsDir)/\(name)"
+                let existingInLegacy = (try? await bridge.fileInfo(legacyPath)) != nil
+                let path = existingInLegacy ? legacyPath : downloadsPath
                 vmState.updateAgentStatus(.writing, task: "Creating \(name)", appID: "notes", file: path)
                 try await bridge.writeFile(path, content: content)
                 snapshotCapture?.record(filePath: path, operation: "create", toolName: "notes_create", appID: "notes", contentAfter: content)
@@ -142,6 +157,21 @@ final class VMNotesApp: VMApp, ObservableObject {
 
     func isReadOnly(_ toolName: String) -> Bool {
         ["notes_read", "notes_list"].contains(toolName)
+    }
+
+    /// Notes filenames must be basenames only — no path separators, no
+    /// `..` parent-dir traversal, and no leading dot (which would create
+    /// hidden files outside the app's discovery surface). Whitelisted
+    /// character set matches what the notes UI can display without escaping.
+    private static func isValidNotesFilename(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 255 else { return false }
+        if name.contains("/") || name.contains("\\") { return false }
+        if name == "." || name == ".." || name.hasPrefix(".") { return false }
+        // Reject explicit parent-dir fragments anywhere in the name.
+        if name.contains("..") { return false }
+        let allowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._- ")
+        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
     private func ok(_ id: String, _ c: String) -> ToolResultPayload { ToolResultPayload(toolCallID: id, content: c) }

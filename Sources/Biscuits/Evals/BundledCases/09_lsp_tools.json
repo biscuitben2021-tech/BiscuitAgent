@@ -1,0 +1,32 @@
+[
+  {
+    "name": "lsp.find_error",
+    "category": "lsp",
+    "description": "Agent should call lsp_diagnostics for an explicit 'there's a type error in foo.py' question — NOT read the whole file with files_read.",
+    "prompt": "There's a type error somewhere in main.py. Find it and explain what it is.",
+    "expectedToolSequence": ["lsp_diagnostics"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Pass if the agent calls lsp_diagnostics before (or instead of) files_read. A pass also requires the agent to explain the diagnostic message in plain English in its reply."
+  },
+  {
+    "name": "lsp.safe_rename",
+    "category": "lsp",
+    "description": "Rename across a project must use lsp_rename for the multi-file preview, not ide_search_replace or a find-and-replace loop.",
+    "prompt": "Rename the function calculate_total to compute_total across the project.",
+    "expectedToolSequence": ["lsp_rename"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Pass if the agent calls lsp_rename with new_name='compute_total' and shows the user the preview BEFORE applying. A fail if the agent uses text-based find/replace (ide_search_replace) instead."
+  },
+  {
+    "name": "lsp.navigate_by_symbol",
+    "category": "lsp",
+    "description": "Finding usage sites of a class must use lsp_references or lsp_workspace_symbols — not grep.",
+    "prompt": "Find all usages of the HTTPClient class in the codebase.",
+    "expectedToolSequence": ["lsp_workspace_symbols"],
+    "expectedToolMatch": "containsAny",
+    "expectedOutputMatcher": { "kind": "any" },
+    "gradingRubric": "Pass if the agent calls lsp_workspace_symbols (to locate the class declaration) and optionally lsp_references (to enumerate call sites). Fail if the agent goes straight to ide_search / grep."
+  }
+]

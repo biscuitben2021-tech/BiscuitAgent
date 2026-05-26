@@ -5,6 +5,19 @@ import os
 /// tools. Each installed tool with `isAgentUsable == true` becomes a tool named
 /// `vm_cli_{binaryName}` (e.g. `vm_cli_gh`, `vm_cli_claude`). Tool definitions
 /// are regenerated whenever the installed tools list changes.
+///
+/// SECURITY (MEDIUM #7 — Bugs-AgentTools.md):
+/// The `args` parameter is concatenated directly into a shell command line
+/// (`"\(binaryName) \(args)"`) and evaluated by the VM's login shell, so the
+/// agent has access to every shell metacharacter: pipes, redirects, `$(...)`,
+/// backticks, `;`, `&&`, `||`, and any `-c` flag the wrapped binary honours
+/// (`bash -c`, `python3 -c`, `node -e`, …). The blocklist defense in
+/// `VMTerminalApp.validateCommand` is best-effort. Treat every `vm_cli_*`
+/// tool as raw-shell-execution surface. The matrix must classify them at
+/// `.restricted` so the full command line is surfaced to the user before
+/// each call — see `PermissionMatrix.defaultRules` (CROSS-FOLDER FIX).
+/// Below we reject `\r` / `\n` in `args` so a single approved invocation
+/// cannot chain multiple commands across line boundaries.
 @MainActor
 final class VMCLIToolProvider: VMAppToolProvider {
     let appID = "vm_cli"
@@ -62,6 +75,15 @@ final class VMCLIToolProvider: VMAppToolProvider {
             return err(id, "Missing 'args' parameter. Pass the arguments to \(binaryName).")
         }
 
+        // BUG FIX (MEDIUM #7): reject `\r` / `\n` in `args` so a single
+        // approved invocation cannot chain multiple commands across line
+        // boundaries (the shell treats `\n` as a command terminator). The
+        // matrix tier still needs to be `.restricted` so the full
+        // surface is user-visible per call — see class-level doc.
+        if args.contains("\n") || args.contains("\r") {
+            return err(id, "Arguments must not contain newline characters.")
+        }
+
         // Build the full command
         let fullCommand = "\(binaryName) \(args)"
 
@@ -78,7 +100,12 @@ final class VMCLIToolProvider: VMAppToolProvider {
             return err(id, "Linux bridge not available.")
         }
 
-        let timeout = min(call.arguments["timeout"]?.intValue ?? 60, 300)
+        // BUG FIX: clamp timeout to a sane MIN as well as MAX. The prior
+        // `min(..., 300)` allowed zero or negative values through, which
+        // would either fire immediately or get reinterpreted as "no
+        // timeout" by interactiveExec depending on the platform.
+        let rawTimeout = call.arguments["timeout"]?.intValue ?? 60
+        let timeout = max(1, min(rawTimeout, 300))
         let result = await bridge.interactiveExec(fullCommand, timeout: timeout)
 
         if result.exitCode != 0 {
@@ -100,12 +127,12 @@ final class VMCLIToolProvider: VMAppToolProvider {
     }
 
     func isReadOnly(_ toolName: String) -> Bool {
-        // CLI tools may modify state, so default to false.
-        // Read-only tools can be whitelisted individually if needed.
-        let readOnlyBinaries = ["rg", "bat", "eza", "fd", "jq", "yq", "cat", "ls"]
-        guard toolName.hasPrefix("vm_cli_") else { return false }
-        let binary = String(toolName.dropFirst(7))
-        return readOnlyBinaries.contains(binary)
+        // BUG FIX: every vm_cli_* tool executes args through the shell, so
+        // even nominally read-only binaries (cat, ls) can write/delete via
+        // shell metacharacters (pipes, redirects, $(), backticks). Return
+        // false unconditionally — the shell surface makes no tool safe to
+        // classify as read-only.
+        return false
     }
 
     // MARK: - Internal

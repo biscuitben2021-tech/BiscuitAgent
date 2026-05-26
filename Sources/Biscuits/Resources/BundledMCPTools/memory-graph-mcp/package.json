@@ -1,0 +1,22 @@
+{
+  "name": "memory-graph-mcp",
+  "version": "1.0.0",
+  "description": "Persistent agent memory graph over MCP. Entities, typed edges, observations, FTS5 + MiniLM semantic search, graph path/neighbor queries, and temporal decay.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "memory-graph-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.3.0",
+    "@xenova/transformers": "^2.17.2"
+  },
+  "license": "MIT"
+}

@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - CodeAct Executor
 
@@ -24,9 +27,11 @@ final class CodeActExecutor {
     /// Checked and cleared at the end of each `run()` call.
     private var pendingResets: Set<UUID> = []
 
-    /// Hash of the last generated tool stub content. Used to skip redundant
-    /// file writes when the tool catalog hasn't changed between calls.
-    private var lastToolStubHash: Int = 0
+    /// Hash of the last generated tool stub content, keyed by conversation.
+    /// Used to skip redundant file writes when the tool catalog hasn't changed
+    /// between calls within the SAME conversation. Each conversation gets its
+    /// own hash so a second conversation always writes its own `biscuits_tools.py`.
+    private var lastToolStubHashByConversation: [UUID: Int] = [:]
 
     /// Live stdout/stderr stream — ChatViewModel subscribes and forwards to the
     /// expandable code/output card in the active assistant message.
@@ -87,12 +92,17 @@ final class CodeActExecutor {
 
     /// Actually perform the session cleanup (called directly or deferred).
     private func performReset(conversationID: UUID) {
+        lastToolStubHashByConversation.removeValue(forKey: conversationID)
         guard let session = sessions.removeValue(forKey: conversationID) else { return }
         try? FileManager.default.removeItem(at: session.hostDir)
         // Best-effort cleanup inside the VM as well — fire-and-forget.
-        let dir = session.linuxDir
+        // Defense-in-depth: route the dir through `shellQuote` even though
+        // session.linuxDir is currently UUID-derived. Same shell-injection
+        // class as fixes #26 / #58 / #87 / #88 / #100 / #109. Pre-quote
+        // before the Task hop so we don't have to capture self.
+        let quotedDir = "'" + session.linuxDir.replacingOccurrences(of: "'", with: "'\\''") + "'"
         Task { [linuxBridge] in
-            _ = await linuxBridge.exec("rm -rf '\(dir)'", timeout: 5)
+            _ = await linuxBridge.exec("rm -rf \(quotedDir)", timeout: 5)
         }
     }
 
@@ -103,21 +113,14 @@ final class CodeActExecutor {
     /// pickle file. Streams stdout/stderr live via `outputStream` and returns
     /// the final result on completion.
     func run(conversationID: UUID, toolCallID: String, parentMessageID: String?, code: String) async -> CodeActResult {
-        // Shadow mode → synthetic success without launching python at all.
-        if linuxBridge.vmState?.shadowMode == true {
-            BiscuitsLog.assistant.info("[SHADOW] Would have executed python_act block (\(code.count) chars)")
-            return CodeActResult(
-                stdout: "[SHADOW] Would have executed \(code.split(separator: "\n").count) line(s) of Python.",
-                stderr: "",
-                exitCode: 0,
-                timedOut: false,
-                droppedGlobals: [],
-                durationMs: 0
-            )
-        }
+        // (Plan Mode rebrand — execution always runs for real now.)
 
         let start = Date()
         executingConversations.insert(conversationID)
+        // Bump seq atomically (no intervening await) so concurrent runs on the
+        // same conversation each see a distinct sequence number. The session is
+        // stored BEFORE the await in `session(for:)`, so the second concurrent
+        // caller finds the existing entry instead of racing to create a second.
         var session = await session(for: conversationID)
         session.seq += 1
         sessions[conversationID] = session
@@ -128,8 +131,10 @@ final class CodeActExecutor {
         // this string, and values containing "/" or ".." could create files
         // outside the expected call directory.
         let rawCallID = toolCallID.isEmpty ? UUID().uuidString : toolCallID
+        // Strip any character that could be used for path traversal.
         let callID = rawCallID
             .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: "..", with: "__")
             .replacingOccurrences(of: "\0", with: "")
         let callRelDir = "calls/\(callID)"
@@ -142,9 +147,31 @@ final class CodeActExecutor {
             let fm = FileManager.default
             try fm.createDirectory(at: hostInbox, withIntermediateDirectories: true)
             try fm.createDirectory(at: hostOutbox, withIntermediateDirectories: true)
+            // TOCTOU guard (drift from fix #91 pattern): user_code.py holds the
+            // Python the agent is about to execute — it routinely contains
+            // credentials pulled from tool outputs, OAuth tokens extracted
+            // from env, and user prompt content the model paraphrased into
+            // code. stream.log captures the wrapper's stdout/stderr, which
+            // accumulates whatever those Python bodies print — same
+            // sensitivity surface (credentials, OAuth tokens, paraphrased
+            // user content). The default atomic-write path would birth
+            // these files 0644 (process umask 0022), briefly exposing
+            // them to any local reader during the rename→open window.
+            // Narrow umask so the temp file is born 0600. Subsequent
+            // Python `open(..., 'a')` appends inherit the seed-write
+            // mode, so narrowing the create call locks the file 0600
+            // for the session's lifetime. Sibling-fix drift from fixes
+            // #119 (user_code.py), #129 (RPC outbox), #153 / #154
+            // (run_session.py + biscuits_tools.py in the same session
+            // dir) — fix #161 closes the last unprotected write site
+            // in the CodeAct session dir.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             // Truncate stream.log so the tailer starts at offset 0.
             try Data().write(to: hostStreamLog)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: hostStreamLog.path)
             try Data(code.utf8).write(to: hostUserCode)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: hostUserCode.path)
         } catch {
             return CodeActResult(
                 stdout: "",
@@ -259,8 +286,17 @@ final class CodeActExecutor {
         )
         // Drop the wrapper script. Hostside write so we don't pay a serial
         // round-trip for the (large) script body.
+        // TOCTOU guard (drift from fix #91 pattern): the wrapper script is
+        // a static compile-time string today, but the file lives in the
+        // session dir alongside user_code.py (fix #119) and the RPC outbox
+        // (fix #129) — both of which we already narrow. Keep posture
+        // consistent across the session dir so a future edit that moves
+        // dynamic content into the wrapper inherits the right mode.
         let wrapperURL = session.hostDir.appendingPathComponent("run_session.py")
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try? Data(Self.wrapperScript.utf8).write(to: wrapperURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: wrapperURL.path)
     }
 
     /// Generate `biscuits_tools.py` from the router's current tool catalog.
@@ -371,13 +407,25 @@ final class CodeActExecutor {
         lines.append("")
 
         let body = lines.joined(separator: "\n")
-        // Skip the file write if the content hasn't changed since last time.
+        // Skip the file write if the content hasn't changed since last time
+        // for THIS conversation. Keyed per-conversation so a new conversation
+        // always gets its own biscuits_tools.py written to its session dir.
         let hash = body.hashValue
-        guard hash != lastToolStubHash else { return }
-        lastToolStubHash = hash
+        guard hash != lastToolStubHashByConversation[session.conversationID] else { return }
+        lastToolStubHashByConversation[session.conversationID] = hash
 
         let hostURL = session.hostDir.appendingPathComponent("biscuits_tools.py")
+        // TOCTOU guard (drift from fix #91 pattern): biscuits_tools.py is
+        // regenerated on every python_act call from the live tool catalog.
+        // Tool definitions can carry MCP server descriptions, custom HTTP
+        // tool manifests, and parameter docstrings paraphrased from upstream
+        // schemas — none of which should sit at 0644 even momentarily. Match
+        // the posture of user_code.py (fix #119) and the RPC outbox (fix
+        // #129) which live in the same session dir.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try? Data(body.utf8).write(to: hostURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: hostURL.path)
     }
 
     // MARK: - Helpers
@@ -657,6 +705,9 @@ private func pythonLiteral(_ s: String) -> String {
 }
 
 /// Escape a docstring body so it can sit inside a triple-quoted Python literal.
+/// Backslashes must be escaped first (before quote escaping) so a trailing `\`
+/// does not break the closing `"""` fence.
 private func escapeDocstring(_ s: String) -> String {
-    s.replacingOccurrences(of: "\"\"\"", with: "\\\"\\\"\\\"")
+    s.replacingOccurrences(of: "\\", with: "\\\\")
+     .replacingOccurrences(of: "\"\"\"", with: "\\\"\\\"\\\"")
 }

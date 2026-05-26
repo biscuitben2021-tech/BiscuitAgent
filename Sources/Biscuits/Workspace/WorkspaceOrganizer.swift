@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Summary of a single organize sweep — returned to the agent so it can tell
 /// the user which files moved where.
@@ -153,7 +156,17 @@ final class WorkspaceOrganizer: ObservableObject {
         let tmpName = "ws_\(UUID().uuidString)_\(sanitize(filename: filename))"
         let stageURL = FileManager.default.temporaryDirectory.appendingPathComponent(tmpName)
         do {
+            // TOCTOU guard: stage file lives in system `/var/folders/.../T/`
+            // which is readable by any process in the user's login session
+            // (and Spotlight-indexable, Time-Machine-scanned). Agent-authored
+            // bytes can be anything including decrypted secrets staged before
+            // upload to the VM. Narrow birth mode to 0600 via umask wrap so
+            // the temp file is never world-readable during the short-lived
+            // stage→upload window.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: stageURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stageURL.path)
         } catch {
             throw NSError(
                 domain: "WorkspaceOrganizer", code: 1,
@@ -241,8 +254,26 @@ final class WorkspaceOrganizer: ObservableObject {
     ///
     /// Exposed to the agent as the `workspace_organize` tool (gated
     /// `.confirm`) so the user always approves the move.
+    ///
+    /// BUG FIX (2026-05-18 audit, CRITICAL #6): validate `rootPath` is a
+    /// safe sweep target before issuing the `find`. The tool parameter
+    /// flows in from the LLM unchecked — prior to this guard an agent
+    /// could pass `/etc`, `/Users/<u>/.ssh`, or any other path the bridge
+    /// has access to, and the subsequent `moveFile` would relocate
+    /// arbitrary files into the workspace. The `.confirm` permission
+    /// surfaces the LLM-controlled root in the prompt summary, but a user
+    /// clicking "approve" sees only the user-facing summary string and
+    /// not necessarily that the agent picked `/etc`.
+    /// Allow ONLY: `/root` (the user's home in the VM), `/root/Workspace`
+    /// and its subpaths, the configured workspaceRoot and its subpaths,
+    /// or `/tmp` (transient and self-cleaning). Reject anything else.
     func organizeLooseFiles(rootPath: String = "/root") async -> WorkspaceOrganizeSummary {
         var summary = WorkspaceOrganizeSummary()
+
+        guard Self.isPermittedSweepRoot(rootPath, workspaceRoot: workspaceRoot) else {
+            summary.errors.append("Refusing to organize outside the workspace: \(rootPath)")
+            return summary
+        }
 
         await ensureAllFolders()
 
@@ -340,5 +371,58 @@ final class WorkspaceOrganizer: ObservableObject {
 
     private func shellEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "'", with: "'\\''")
+    }
+
+    // MARK: - Sweep root validation
+    //
+    // BUG FIX (2026-05-18 audit, CRITICAL #6): the LLM controls
+    // `rootPath` via the `workspace_organize` tool argument. Without
+    // validation, an agent can pass `/etc`, `/Users/<u>/.ssh`, or any
+    // other path the bridge can access and the subsequent `find` +
+    // `moveFile` will sweep files OUT OF those paths into the workspace.
+    // The `.confirm` prompt summary shows the path but is easy to miss.
+    // Hard-code an allowlist of legitimate sweep targets so the parameter
+    // is only useful for the design intent: sweeping inside the user's
+    // VM home or the workspace tree.
+
+    /// Returns true iff `path` is a legitimate sweep root: `/root` itself,
+    /// `/root/Workspace` and its subpaths, the configured `workspaceRoot`
+    /// and its subpaths, or `/tmp` / `/var/tmp` (transient scratch).
+    /// Rejects paths containing `..` traversal segments regardless of the
+    /// prefix.
+    static func isPermittedSweepRoot(_ rawPath: String, workspaceRoot: String) -> Bool {
+        let path = rawPath.trimmingCharacters(in: .whitespaces)
+        guard !path.isEmpty else { return false }
+        // Hard refusal on any `..` segment — defense-in-depth over the
+        // prefix check below.
+        if path.split(separator: "/", omittingEmptySubsequences: true).contains("..") {
+            return false
+        }
+        // Absolute-path requirement: the tool's contract is "VM-absolute
+        // sweep root." Relative paths get rejected so a future caller
+        // can't accidentally pass a relative path that resolves to the
+        // wrong place.
+        guard path.hasPrefix("/") else { return false }
+        // Normalised workspace root (strip trailing slash for prefix
+        // comparison; we compare both exact match and `<root>/` prefix).
+        let trimmedWorkspaceRoot: String = {
+            var r = workspaceRoot
+            while r.hasSuffix("/") && r.count > 1 { r.removeLast() }
+            return r
+        }()
+        // Allowlist.
+        let permittedExact: Set<String> = ["/root", "/tmp", "/var/tmp"]
+        if permittedExact.contains(path) { return true }
+        if path == trimmedWorkspaceRoot { return true }
+        let permittedPrefixes: [String] = [
+            "/root/",
+            "/tmp/",
+            "/var/tmp/",
+            "\(trimmedWorkspaceRoot)/"
+        ]
+        for prefix in permittedPrefixes {
+            if path.hasPrefix(prefix) { return true }
+        }
+        return false
     }
 }

@@ -15,13 +15,14 @@ struct ChatSidebarView: View {
         VStack(spacing: 0) {
             // Header
             HStack {
-                Text("Biscuits")
-                    .font(.headline)
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                Text("BISCUITS")
+                    .font(DesignSystem.specKicker())
+                    .foregroundColor(DesignSystem.primaryText)
                 Spacer()
                 Button(action: { showSettings = true }) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 14))
+                        .foregroundColor(DesignSystem.secondaryText)
                 }
                 .buttonStyle(.plain)
                 .help("Settings")
@@ -57,16 +58,15 @@ struct ChatSidebarView: View {
                 .help("New conversation — open menu for ephemeral / incognito")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 16)
 
             Divider()
 
-            // Search field — debounced FTS5 lookup against the conversations.
+            // Search field
             searchField
+                .padding(.bottom, 8)
 
-            Divider()
-
-            // Conversation list — replaced by search results when the user is
+            // Conversation list
             // actively searching so the sidebar can serve double duty.
             if !chatVM.searchQuery.trimmedBiscuitsValue.isEmpty {
                 searchResultsList
@@ -105,10 +105,10 @@ struct ChatSidebarView: View {
                                 Spacer().frame(height: 40)
                                 Image(systemName: "bubble.left.and.bubble.right")
                                     .font(.system(size: 28))
-                                    .foregroundColor(.secondary.opacity(0.3))
+                                    .foregroundColor(DesignSystem.secondaryText.opacity(0.5))
                                 Text("Start a conversation")
-                                    .foregroundColor(.secondary)
-                                    .font(.callout)
+                                    .foregroundColor(DesignSystem.primaryText)
+                                    .font(DesignSystem.body(size: 13))
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.top, 40)
@@ -116,11 +116,25 @@ struct ChatSidebarView: View {
                     }
                     .padding(.vertical, 8)
                 }
+                // BUG FIX (the project guardrails anti-pattern #2/#4): the original
+                // handler wrapped every scroll in `withAnimation(.easeOut(
+                // 0.2))`. During an autonomous turn the conversation can
+                // grow by several tool/tool-result messages in quick
+                // succession; the animated scrolls then stacked and the
+                // layout pipeline starved (same root cause as the
+                // white-page-during-streaming fix applied to the main
+                // ChatView). Jump-cut to the latest message instead, and
+                // throttle by the streaming chunk counter when the parent
+                // is mid-stream (matches `ChatView.scrollToBottom`'s
+                // `outputChunksSoFar / 8` cadence — see ChatView:422).
                 .onChange(of: chatVM.activeConversation?.messages.count) { _ in
                     if let last = chatVM.activeConversation?.messages.last {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+                .onChange(of: (chatVM.streamingMetrics?.outputChunksSoFar ?? 0) / 8) { _ in
+                    if let last = chatVM.activeConversation?.messages.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
             }
@@ -146,13 +160,16 @@ struct ChatSidebarView: View {
                 .padding(.vertical, 4)
             }
 
-            Divider()
-
             // Input area
+            Divider()
             HStack(spacing: 8) {
-                TextField("Message...", text: $chatVM.inputText)
+                TextField("Message...", text: $chatVM.inputText, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(DesignSystem.body(size: 13))
+                    .foregroundColor(DesignSystem.primaryText)
+                    .lineLimit(1...4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                     .onSubmit { chatVM.send() }
 
                 if chatVM.isProcessing {
@@ -162,7 +179,7 @@ struct ChatSidebarView: View {
                     Button(action: { chatVM.send() }) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 20))
-                            .foregroundColor(chatVM.canSend ? Color(hex: "#C89B3C") : .secondary.opacity(0.3))
+                            .foregroundColor(chatVM.canSend ? DesignSystem.accentTerracotta : DesignSystem.secondaryText.opacity(0.5))
                     }
                     .buttonStyle(.plain)
                     .disabled(!chatVM.canSend)
@@ -170,7 +187,12 @@ struct ChatSidebarView: View {
             }
             .padding(12)
         }
-        .background(Color(.windowBackgroundColor))
+        // Solid sidebar background. Transparent sidebars on macOS 14+/Tahoe
+        // let the underlying window material leak through, which breaks
+        // contrast for accent-coloured themes and can bleed desktop
+        // wallpaper through `hiddenTitleBar` windows. Anchor to the design
+        // system canvas so contrast tokens stay valid.
+        .background(DesignSystem.baseLightCanvas)
     }
 
     /// A conversation flattened with its indentation level. Used so the
@@ -206,7 +228,7 @@ struct ChatSidebarView: View {
                 if indentLevel > 0 {
                     Image(systemName: "arrow.turn.down.right")
                         .font(.system(size: 9))
-                        .foregroundColor(Color(hex: "#C89B3C").opacity(0.7))
+                        .foregroundColor(DesignSystem.accent.opacity(0.7))
                         .padding(.leading, CGFloat(indentLevel - 1) * 10)
                 }
                 if let platform = conv.sourcePlatform {
@@ -217,23 +239,24 @@ struct ChatSidebarView: View {
                         if conv.isFork {
                             Image(systemName: "arrow.triangle.branch")
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(Color(hex: "#C89B3C"))
+                                .foregroundColor(DesignSystem.accentTerracotta)
                         }
                         Text(conv.title)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(DesignSystem.body(size: 12))
+                            .foregroundColor(DesignSystem.primaryText)
                             .lineLimit(1)
                         if let count = divergenceCount(for: conv), count > 0 {
                             Text("+\(count)")
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color(hex: "#C89B3C"))
+                                .font(DesignSystem.specKicker())
+                                .foregroundColor(DesignSystem.accentTerracotta)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
-                                .background(Color(hex: "#C89B3C").opacity(0.12), in: Capsule())
+                                .background(DesignSystem.accentTerracotta.opacity(0.10), in: Capsule())
                         }
                     }
                     Text(conv.previewText)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
+                        .font(DesignSystem.body(size: 10))
+                        .foregroundColor(DesignSystem.secondaryText)
                         .lineLimit(1)
                 }
                 Spacer()
@@ -242,7 +265,7 @@ struct ChatSidebarView: View {
             .padding(.vertical, 6)
             .background(
                 chatVM.activeConversation?.id == conv.id
-                    ? Color.accentColor.opacity(0.1)
+                    ? DesignSystem.accentTerracotta.opacity(0.10)
                     : Color.clear
             )
             .contentShape(Rectangle())
@@ -286,10 +309,11 @@ struct ChatSidebarView: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11))
-                .foregroundColor(.secondary)
+                .foregroundColor(DesignSystem.secondaryText)
             TextField("Search conversations", text: $chatVM.searchQuery)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12))
+                .font(DesignSystem.body(size: 12))
+                .foregroundColor(DesignSystem.primaryText)
             if chatVM.isSearching {
                 ProgressView()
                     .controlSize(.mini)
@@ -300,7 +324,7 @@ struct ChatSidebarView: View {
                 }) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(DesignSystem.secondaryText)
                 }
                 .buttonStyle(.plain)
                 .help("Clear search")
@@ -308,6 +332,9 @@ struct ChatSidebarView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        .background(DesignSystem.separator.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         // 150 ms debounce — feels instant on a fast machine, and well within
         // the 100 ms-after-stable-typing acceptance bar.
         .task(id: chatVM.searchQuery) {
@@ -327,10 +354,10 @@ struct ChatSidebarView: View {
             VStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 18))
-                    .foregroundColor(.secondary.opacity(0.4))
+                    .foregroundColor(DesignSystem.muted.opacity(0.45))
                 Text(chatVM.isSearching ? "Searching…" : "No matches")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .font(DesignSystem.sans(12))
+                    .foregroundColor(DesignSystem.muted)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 16)
@@ -354,12 +381,13 @@ struct ChatSidebarView: View {
                     PlatformBadge(platform: platform)
                 }
                 Text(conversation.title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(DesignSystem.sans(12, weight: .medium))
+                    .foregroundColor(DesignSystem.ink)
                     .lineLimit(1)
                 Spacer()
                 Text("\(hits.count)")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(DesignSystem.muted)
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
@@ -371,11 +399,11 @@ struct ChatSidebarView: View {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: hit.role == .user ? "person.fill" : "sparkles")
                             .font(.system(size: 9))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(DesignSystem.muted)
                             .padding(.top, 2)
                         Text(Self.stripHighlightMarks(hit.snippet))
                             .font(.system(size: 10))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(DesignSystem.muted)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                         Spacer()

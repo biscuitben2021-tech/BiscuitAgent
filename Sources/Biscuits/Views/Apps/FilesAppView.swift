@@ -48,6 +48,12 @@ struct FilesAppView: View {
             // Content area — universal preview routes to the right pane based
             // on the file's extension. PreviewLoader runs all decoding off the
             // main thread, so even huge files don't freeze the UI.
+            //
+            // BUG FIX (the project guardrails UI anti-pattern #1, applied to HSplitView):
+            // give the preview pane an explicit `minWidth` so the user can't
+            // drag the splitter so narrow that the preview collapses to
+            // zero. A zero-width preview pane reads as a blank pane on
+            // the right side of the app and is hard to recover from.
             Group {
                 if let path = selectedPath {
                     FilePreviewView(source: .vmPath(path))
@@ -56,6 +62,7 @@ struct FilesAppView: View {
                     FilePreviewPlaceholder()
                 }
             }
+            .frame(minWidth: 320)
         }
     }
 }

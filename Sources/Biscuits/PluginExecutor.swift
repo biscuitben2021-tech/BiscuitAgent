@@ -32,25 +32,56 @@ actor PluginExecutor {
         // privileges of the Biscuits process (not sandboxed in the VM). A typosquatted
         // or compromised npm package would have full filesystem access on the host Mac.
         // The environment is filtered to safe variables, but the code itself is untrusted.
-
-        // Validate the package ID against a basic allowlist pattern to reduce supply
-        // chain attack surface. Only scoped packages (@scope/name) or simple package
-        // names (alphanumeric, hyphens, dots, underscores) are allowed. This blocks
-        // obvious injection vectors like shell metacharacters or path traversal.
-        let packageID = manifest.mcpPackageID
-        if !Self.isValidMCPPackageID(packageID) {
-            throw PluginError.startFailed(
-                "Invalid MCP package ID '\(packageID)'. "
-                + "Only scoped npm packages (@scope/name) or simple package names "
-                + "(letters, numbers, hyphens, dots, underscores) are allowed."
-            )
-        }
-
+        //
+        // Bundled-local branch: when `manifest.bundledLocalPath` is non-nil, the
+        // server source lives inside the .app bundle at a path we control
+        // (resolved from `Bundle.module` by `BundledMCPToolsLoader`). The signed
+        // bundle is read-only in normal installs and does not include node_modules,
+        // so we first mirror the server into a writable runtime cache and run
+        // `npm install --omit=dev` there with an isolated npm cache. Then we spawn
+        // `node <runtime>/src/index.js`. This keeps first launch honest: a bundled
+        // MCP server either really initializes and lists tools, or start() reports
+        // the install/start error instead of claiming the plugin is usable.
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["npx", "-y", packageID]
+        if let bundledPath = manifest.bundledLocalPath {
+            let runtime = try await prepareBundledRuntime(manifest: manifest, bundledEntrypointPath: bundledPath)
+            process.arguments = ["node", runtime.entrypoint.path]
+            process.currentDirectoryURL = runtime.root
+        } else {
+            // Validate the package ID against a basic allowlist pattern to reduce supply
+            // chain attack surface. Only scoped packages (@scope/name) or simple package
+            // names (alphanumeric, hyphens, dots, underscores) are allowed. This blocks
+            // obvious injection vectors like shell metacharacters or path traversal.
+            let packageID = manifest.mcpPackageID
+            if !Self.isValidMCPPackageID(packageID) {
+                throw PluginError.startFailed(
+                    "Invalid MCP package ID '\(packageID)'. "
+                    + "Only scoped npm packages (@scope/name) or simple package names "
+                    + "(letters, numbers, hyphens, dots, underscores) are allowed."
+                )
+            }
+            process.arguments = ["npx", "-y", packageID]
+        }
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+
+        // Drain stderr asynchronously. If we leave the pipe attached with no
+        // reader, npm/Node logs fill the 16-64 KB kernel buffer and the child
+        // deadlocks on its next write(2) to stderr — every subsequent JSON-RPC
+        // response over stdout stalls and the 30s sendRPC timeout fires. Log
+        // the stderr lines at debug level so plugin startup errors surface.
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !line.isEmpty {
+                BiscuitsLog.plugin.debug("[\(manifest.id, privacy: .public) stderr] \(line, privacy: .public)")
+            }
+        }
 
         // Set up environment — allowlist only safe, non-sensitive variables.
         // Plugin-specific vars (from the env parameter) are added explicitly by
@@ -101,6 +132,135 @@ actor PluginExecutor {
         sessions[manifest.id] = session
 
         return session
+    }
+
+    // MARK: - Bundled MCP runtime preparation
+
+    private struct BundledRuntime {
+        let root: URL
+        let entrypoint: URL
+    }
+
+    /// Prepare a bundled MCP server for execution.
+    ///
+    /// The bundled resources are source files only. Node cannot import
+    /// `@modelcontextprotocol/sdk` or package-specific deps until `node_modules`
+    /// exists, and writing into a signed app bundle is the wrong place to create
+    /// it. We mirror the bundle folder into app data and install deps there.
+    private func prepareBundledRuntime(manifest: PluginManifest,
+                                       bundledEntrypointPath: String) async throws -> BundledRuntime {
+        let fm = FileManager.default
+        let sourceEntrypoint = URL(fileURLWithPath: bundledEntrypointPath)
+        let sourceRoot = sourceEntrypoint
+            .deletingLastPathComponent()   // src
+            .deletingLastPathComponent()   // <plugin id>
+
+        let sourcePackage = sourceRoot.appendingPathComponent("package.json")
+        guard fm.fileExists(atPath: sourcePackage.path),
+              fm.fileExists(atPath: sourceEntrypoint.path) else {
+            throw PluginError.startFailed("Bundled MCP source for '\(manifest.id)' is missing package.json or src/index.js")
+        }
+
+        let runtimeBase = BiscuitsStorage.directory(named: "v2/BundledMCPRuntime")
+        let runtimeRoot = runtimeBase.appendingPathComponent(manifest.id, isDirectory: true)
+        let markerURL = runtimeRoot.appendingPathComponent(".biscuits-source-fingerprint")
+        let fingerprint = Self.bundledSourceFingerprint(sourceRoot: sourceRoot)
+        let existingFingerprint = (try? String(contentsOf: markerURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let nodeModules = runtimeRoot.appendingPathComponent("node_modules", isDirectory: true)
+
+        if existingFingerprint != fingerprint || !fm.fileExists(atPath: nodeModules.path) {
+            try? fm.removeItem(at: runtimeRoot)
+            try fm.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
+            try Self.copyBundledSource(from: sourceRoot, to: runtimeRoot)
+            try await Self.installBundledDependencies(runtimeRoot: runtimeRoot, pluginID: manifest.id)
+            try fingerprint.write(to: markerURL, atomically: true, encoding: .utf8)
+        }
+
+        let runtimeEntrypoint = runtimeRoot.appendingPathComponent("src/index.js")
+        guard fm.fileExists(atPath: runtimeEntrypoint.path) else {
+            throw PluginError.startFailed("Prepared bundled MCP runtime for '\(manifest.id)' has no src/index.js")
+        }
+        return BundledRuntime(root: runtimeRoot, entrypoint: runtimeEntrypoint)
+    }
+
+    private static func copyBundledSource(from sourceRoot: URL, to runtimeRoot: URL) throws {
+        let fm = FileManager.default
+        let entries = try fm.contentsOfDirectory(at: sourceRoot, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name == "node_modules" || name == ".DS_Store" || name == "audit.log" { continue }
+            let dest = runtimeRoot.appendingPathComponent(name, isDirectory: false)
+            try fm.copyItem(at: entry, to: dest)
+        }
+    }
+
+    private static func installBundledDependencies(runtimeRoot: URL, pluginID: String) async throws {
+        let cacheDir = runtimeRoot.appendingPathComponent(".npm-cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let hasLock = FileManager.default.fileExists(atPath: runtimeRoot.appendingPathComponent("package-lock.json").path)
+        let npmCommand = hasLock ? "ci" : "install"
+        let args = ["npm", npmCommand, "--omit=dev", "--no-audit", "--no-fund"]
+
+        let result = try await ProcessRunner.runCapturing(
+            executable: "/usr/bin/env",
+            arguments: args,
+            environment: npmInstallEnvironment(cacheDir: cacheDir),
+            currentDirectory: runtimeRoot,
+            timeout: 300
+        )
+        guard result.exitCode == 0 else {
+            let stderr = result.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stdout = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = stderr.isEmpty ? stdout : stderr
+            throw PluginError.startFailed(
+                "npm \(npmCommand) failed for bundled MCP '\(pluginID)' (exit \(result.exitCode)): \(String(detail.prefix(800)))"
+            )
+        }
+    }
+
+    private static func npmInstallEnvironment(cacheDir: URL) -> [String: String] {
+        let allowedKeys: Set<String> = [
+            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR",
+            "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+            "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+            "NVM_DIR"
+        ]
+        let parent = ProcessInfo.processInfo.environment
+        var env: [String: String] = [:]
+        for key in allowedKeys {
+            if let value = parent[key] { env[key] = value }
+        }
+        env["NPM_CONFIG_CACHE"] = cacheDir.path
+        env["npm_config_cache"] = cacheDir.path
+        env["NPM_CONFIG_AUDIT"] = "false"
+        env["NPM_CONFIG_FUND"] = "false"
+        return env
+    }
+
+    private static func bundledSourceFingerprint(sourceRoot: URL) -> String {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: sourceRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return sourceRoot.path
+        }
+
+        var parts: [String] = []
+        for case let url as URL in enumerator {
+            if url.pathComponents.contains("node_modules") { continue }
+            if url.lastPathComponent == ".DS_Store" || url.lastPathComponent == "audit.log" { continue }
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+            guard values?.isRegularFile == true else { continue }
+            let rel = url.path.replacingOccurrences(of: sourceRoot.path + "/", with: "")
+            let size = values?.fileSize ?? 0
+            let mtime = values?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            parts.append("\(rel):\(size):\(String(format: "%.3f", mtime))")
+        }
+        return parts.sorted().joined(separator: "\n")
     }
 
     func stop(pluginID: String) async {
@@ -199,18 +359,57 @@ actor PluginExecutor {
             throw PluginError.rpcError(message)
         }
 
-        guard let result = response["result"] as? [String: Any],
-              let content = result["content"] as? [[String: Any]] else {
-            return "OK"
+        guard let result = response["result"] as? [String: Any] else {
+            // No `result` and no `error` — the server returned a malformed
+            // JSON-RPC response. Surface a parse error rather than silently
+            // claiming success ("OK"); the previous behaviour caused the
+            // agent to believe a broken MCP server had completed the call.
+            throw PluginError.rpcError("MCP server returned no result and no error for tools/call '\(name)' — response was \(response)")
         }
 
-        // Extract text content from MCP response
-        return content.compactMap { block in
-            if block["type"] as? String == "text" {
-                return block["text"] as? String
+        // Per the MCP spec, a tool may signal an error via `result.isError`
+        // while still returning a `content[]` describing what went wrong.
+        // Surface that as an RPC error so the assistant treats it like one.
+        let isError = (result["isError"] as? Bool) ?? false
+
+        // Extract text content from the MCP response. Per spec, every block
+        // has a `type` discriminator — "text", "image", "resource", etc.
+        // We surface "text" blocks verbatim and describe the non-text block
+        // kinds inline so the agent at least knows something came back.
+        if let content = result["content"] as? [[String: Any]] {
+            let pieces = content.compactMap { block -> String? in
+                let kind = block["type"] as? String ?? "unknown"
+                switch kind {
+                case "text":
+                    return block["text"] as? String
+                case "image":
+                    let mime = block["mimeType"] as? String ?? "image"
+                    return "[image (\(mime)) — \(((block["data"] as? String)?.count ?? 0)) bytes base64]"
+                case "resource":
+                    let uri = (block["resource"] as? [String: Any])?["uri"] as? String ?? "?"
+                    return "[resource: \(uri)]"
+                default:
+                    return "[\(kind) content block]"
+                }
             }
-            return nil
-        }.joined(separator: "\n")
+            let text = pieces.joined(separator: "\n")
+            if isError {
+                throw PluginError.rpcError(text.isEmpty ? "MCP tool reported an error" : text)
+            }
+            return text.isEmpty ? "(MCP tool returned an empty content array)" : text
+        }
+
+        // No `content` array at all — uncommon but allowed when the tool's
+        // result schema is purely structured. Surface the structured result
+        // verbatim instead of silently dropping it on the floor.
+        if isError {
+            throw PluginError.rpcError("MCP tool reported an error with no content array: \(result)")
+        }
+        if let json = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: json, encoding: .utf8) {
+            return str
+        }
+        return "(MCP tool returned a result with no decodable content)"
     }
 
     // MARK: - Package ID Validation
@@ -251,7 +450,17 @@ actor PluginExecutor {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let line = String(data: data, encoding: .utf8) else { return }
         let message = line + "\n"
-        pipe.fileHandleForWriting.write(Data(message.utf8))
+        // FileHandle.write(_:) variants without `contentsOf:` raise an
+        // *uncatchable* Objective-C `NSException` on broken pipe (EPIPE)
+        // — when the plugin subprocess has died, the next write tears
+        // down the host process. Use the throwing variant
+        // (`write(contentsOf:)`, macOS 10.15.4+) and swallow errors:
+        // the next read will time out and surface the failure cleanly.
+        do {
+            try pipe.fileHandleForWriting.write(contentsOf: Data(message.utf8))
+        } catch {
+            BiscuitsLog.assistant.warning("PluginExecutor: writeJSON failed (plugin likely exited) — \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func sendRPC(_ request: [String: Any], to session: PluginSession) async throws -> [String: Any] {
@@ -330,6 +539,14 @@ actor PluginExecutor {
 
 /// Helper that buffers partial reads from a pipe and tracks whether the continuation has been resumed.
 /// Used by `PluginExecutor.readJSONLine` to prevent double-resume and to deliver line-delimited JSON.
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - Every mutable field (`data`, `resumed`, `sourceResumed`) is read
+//    and written exclusively inside `lock`-guarded blocks. The `source`
+//    didSet observer also enters the lock to reset `sourceResumed`.
+//  - The pipe's GCD source callback and the caller awaiting a JSON
+//    line both enter the same lock before touching state.
+// All mutation is gated through the private `lock: NSLock`.
 private final class ReadBuffer: @unchecked Sendable {
     private var data = Data()
     private let lock = NSLock()

@@ -45,12 +45,26 @@ final class DaemonClient: ObservableObject {
     }
 
     deinit {
-        // pollTimer is a Foundation Timer scheduled on the main runloop.
-        // Invalidating from a deinit (which can run off-main) requires a hop.
-        // Timer is not Sendable, so we can't capture it in an async closure;
-        // invalidate immediately on the current thread (Timer.invalidate() is
-        // safe to call from any thread, even though scheduling isn't).
-        pollTimer?.invalidate()
+        // BUG FIX: Foundation `Timer.invalidate()` per Apple docs MUST be
+        // called from the thread on which the timer was installed (the
+        // main runloop, here). Calling it from a background-thread deinit
+        // races the runloop's source removal and has been observed to
+        // crash on shutdown. Hop to main via DispatchQueue (which CAN
+        // carry the Timer reference since this isn't a Sendable boundary
+        // — DispatchQueue.async captures aren't required to be Sendable
+        // outside Swift concurrency).
+        //
+        // Deinit-vs-async-dispatch ordering: the captured `timer` outlives
+        // the DaemonClient — but Timer's fire callback already holds
+        // `[weak self]` (see `startHealthPolling`), so a fire racing the
+        // invalidate is a benign no-op (weak self is nil → the closure
+        // body returns immediately). A future refactor that replaces the
+        // Timer with a structured-concurrency Task would let cancellation
+        // ride the same actor as the deinit; for now the local copy +
+        // weak-self invariant is the surgical safety net.
+        if let timer = pollTimer {
+            DispatchQueue.main.async { timer.invalidate() }
+        }
         // Subscription connection is owned by us; closing the fd is safe to
         // do off-main since UnixSocketConnection.close() is idempotent and
         // doesn't touch any actor-isolated state.
@@ -92,6 +106,21 @@ final class DaemonClient: ObservableObject {
                     self.tasks = summaries
                 }
                 self.lastError = nil
+                // Re-subscribe if the long-lived notification connection
+                // dropped — this covers two cases:
+                //   (1) The daemon restarted and our prior connection went
+                //       silent. The new daemon has no record of our
+                //       subscription, so we need to re-`.subscribe`.
+                //   (2) The daemon token rotated (uninstall/reinstall,
+                //       manual `daemon.token` delete). Our subscription
+                //       reuses the OLD token snapshot taken at subscribe()
+                //       time, so the daemon's auth check now rejects every
+                //       frame. The read loop catches the close and we
+                //       re-subscribe here with `DaemonTokenStore.load()`
+                //       — which picks up the fresh token from disk.
+                if subscriptionConnection == nil {
+                    subscribe()
+                }
             }
         } catch {
             self.isDaemonReachable = false
@@ -221,6 +250,26 @@ final class DaemonClient: ObservableObject {
                             self.notifications.send(captured)
                             self.applyNotificationLocally(captured)
                         }
+                    } else if let resp = env.response,
+                              case .error(let err) = resp,
+                              err.code == .unauthorized {
+                        // Auth rejected — most likely the daemon token
+                        // rotated (uninstall/reinstall, manual
+                        // `daemon.token` delete) and our cached token is
+                        // stale. Close the connection so `pollHealth`
+                        // sees `subscriptionConnection == nil` on its
+                        // next tick and re-subscribes with a fresh token
+                        // via `DaemonTokenStore.load()`. Without this
+                        // tear-down, the read loop would silently
+                        // discard every error response (no
+                        // `notification` to publish) and never recover.
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.subscriptionConnection?.close()
+                            self.subscriptionConnection = nil
+                            self.lastError = "Subscription rejected — token rotated; will re-subscribe on next poll"
+                        }
+                        return
                     }
                 } catch {
                     DispatchQueue.main.async {

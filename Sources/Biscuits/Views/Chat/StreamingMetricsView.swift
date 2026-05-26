@@ -8,17 +8,13 @@ struct StreamingMetricsView: View {
     /// `@ObservedObject` so the per-turn counter ticks live without resubscribing.
     @ObservedObject var costGovernor: CostGovernor
     /// Optional calibrator metrics — when supplied, the pill also shows the
-    /// current ask-rate (% of turns interrupted by an agent question). The
-    /// research baseline is ~7%; un-calibrated agents run at ~16%, so this is
-    /// the most important number for measuring whether the calibrator is
-    /// pulling its weight. Wrapped in `Optional` so callers without a
-    /// calibrator wired up (gateway, tests) can still construct the view.
-    @ObservedObject var calibratorMetrics: CalibratorMetrics
+    /// current ask-rate (% of turns interrupted by an agent question).
+    let calibratorMetrics: CalibratorMetrics?
 
     init(metrics: StreamingMetrics, costGovernor: CostGovernor, calibratorMetrics: CalibratorMetrics? = nil) {
         self.metrics = metrics
         self.costGovernor = costGovernor
-        self.calibratorMetrics = calibratorMetrics ?? CalibratorMetrics()
+        self.calibratorMetrics = calibratorMetrics
     }
 
     var body: some View {
@@ -60,14 +56,9 @@ struct StreamingMetricsView: View {
                 )
             }
 
-            // Calibrator ask-rate pill — only shows once we've scored at least
-            // a few turns, otherwise the percentage is dominated by noise.
-            // Color shifts from red (high) to gold (target band) to green
-            // (better than baseline) so the user can read the calibrator's
-            // health at a glance.
-            if calibratorMetrics.turnsScored >= 3 {
-                let pct = calibratorMetrics.askRatePercent
-                askRateLabel(percent: pct, suppressedCount: calibratorMetrics.turnsSuppressed)
+            // Calibrator ask-rate pill
+            if let calibratorMetrics = calibratorMetrics {
+                CalibratorAskRatePill(metrics: calibratorMetrics)
             }
         }
         .padding(.horizontal, 12)
@@ -79,23 +70,29 @@ struct StreamingMetricsView: View {
         HStack(spacing: 3) {
             Image(systemName: icon)
                 .font(.system(size: 9, weight: .medium))
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
             Text(value)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
         }
     }
+}
 
-    /// Specialized variant of `metricLabel` for the calibrator ask-rate. Color
-    /// is computed from the percentage so the user can tell at a glance
-    /// whether the calibrator is in the target band (~7% — matches Anthropic's
-    /// human-baseline interrupt rate). Tooltip surfaces the suppression count
-    /// so the user can see how many questions never reached them.
+private struct CalibratorAskRatePill: View {
+    @ObservedObject var metrics: CalibratorMetrics
+
+    var body: some View {
+        if metrics.turnsScored >= 3 {
+            let pct = metrics.askRatePercent
+            askRateLabel(percent: pct, suppressedCount: metrics.turnsSuppressed)
+        }
+    }
+
     private func askRateLabel(percent: Double, suppressedCount: Int) -> some View {
         let color: Color
         switch percent {
         case 0..<8:    color = Color.green
-        case 8..<12:   color = Color(hex: "#C89B3C")
+        case 8..<12:   color = DesignSystem.accent
         default:       color = Color.red
         }
         return HStack(spacing: 3) {

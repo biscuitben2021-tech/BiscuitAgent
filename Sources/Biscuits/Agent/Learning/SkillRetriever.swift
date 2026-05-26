@@ -44,6 +44,12 @@ final class SkillRetriever {
     /// Threshold above which a skill is a strong match (full body injected).
     private let strongMatchThreshold: Double = 0.80
 
+    /// IDs of skills retrieved (and therefore injected into the prompt)
+    /// during the current turn. Consumed by `SelfLearningCoordinator` on
+    /// the post-turn delegate hook so the health monitor can attribute
+    /// the task's outcome to those skills. Reset per turn.
+    private var currentTurnSkillIDs: [UUID] = []
+
     init(skillStore: SkillStore, vectorStore: MemoryVectorStore?) {
         self.skillStore = skillStore
         self.vectorStore = vectorStore
@@ -118,10 +124,22 @@ final class SkillRetriever {
 
                 \(body)
                 """
+                if let uuid = UUID(uuidString: topMatch.sourceID) {
+                    currentTurnSkillIDs.append(uuid)
+                }
             }
         }
 
-        // Matches 2-3: names only (progressive disclosure)
+        // Matches 2-3: names only (progressive disclosure).
+        // BUG FIX: previously we also appended the suggested matches' UUIDs
+        // to `currentTurnSkillIDs`, which caused `SkillHealthMonitor.
+        // recordApplication` to attribute the turn's outcome to every
+        // *suggested* skill as if it had been used. The agent only sees
+        // the full body of the top match — suggested skills surface as
+        // names and are not necessarily applied. Inflating their
+        // `successCount` / `failureCount` skewed `isEffective` /
+        // `isDegraded` toward whatever the dominant top-match skill was.
+        // Now only the top match contributes to per-turn health metrics.
         for match in matches.dropFirst().prefix(2) {
             if let manifest = await skillStore.loadManifest(skillID: match.sourceID) {
                 suggestedNames.append(manifest.name)
@@ -145,6 +163,17 @@ final class SkillRetriever {
     func invalidateCatalog() {
         catalogCache = nil
         catalogBuiltAt = nil
+    }
+
+    /// Return the skill IDs retrieved during the current turn and clear
+    /// the buffer. Called by `SelfLearningCoordinator` from the post-turn
+    /// delegate hook so `SkillHealthMonitor.recordApplication` fires for
+    /// every skill that was actually injected into the prompt this turn.
+    func consumeTurnSkills() -> [UUID] {
+        defer { currentTurnSkillIDs.removeAll() }
+        // Deduplicate while preserving order.
+        var seen = Set<UUID>()
+        return currentTurnSkillIDs.filter { seen.insert($0).inserted }
     }
 
     /// Check if a retrieval result indicates a partial match suitable for DERIVE mode.

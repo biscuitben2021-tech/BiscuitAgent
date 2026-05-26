@@ -98,4 +98,8 @@ final class VMAppToolProviderAdapter: AgentToolProvider {
     func isReadOnly(_ toolName: String) -> Bool {
         wrapped.isReadOnly(toolName)
     }
+
+    func reportsAuthoritativeMutationStatus(for toolName: String) -> Bool {
+        wrapped.reportsAuthoritativeMutationStatus(for: toolName)
+    }
 }

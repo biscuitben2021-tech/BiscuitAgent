@@ -29,6 +29,12 @@ final class VMIDEApp: VMApp, ObservableObject {
     /// runs before the intelligence bootstrap). Set by `IntelligenceBootstrap`
     /// once `MemoryVectorStore` is available.
     var codebaseIndexer: CodebaseIndexer?
+    /// Host-side language server client. Optional so VMIDEApp can be
+    /// constructed before the LSP subsystem is wired. Set by the workspace
+    /// bootstrap once `IDELanguageServer` has been built. When present,
+    /// `ide_open` / `ide_save` calls notify the LSP so it can produce
+    /// diagnostics, and `ide_close` tells it to release the document.
+    var languageServer: IDELanguageServer?
 
     @Published var sidebarMode: IDESidebarMode = .explorer
     @Published var panelMode: IDEPanelMode = .problems
@@ -45,6 +51,16 @@ final class VMIDEApp: VMApp, ObservableObject {
         self.workspace = IDEWorkspace(bridge: bridge)
         self.search = IDESearchEngine(bridge: bridge)
         self.git = IDEGitIntegration(bridge: bridge)
+
+        // CRITICAL: point the git integration at the user's workspace root.
+        // Without this, `IDEGitIntegration.workDir` keeps its default (`/root`)
+        // and every `ide_git_*` tool runs against `/root` regardless of which
+        // workspace the user has open — commits / branches / pushes land in
+        // a path the user can't see.
+        let workspaceRootAgentPath = AgentOSPaths.agentPath(forHostURL: AgentOSPaths.root)
+        if !workspaceRootAgentPath.isEmpty {
+            self.git.setWorkDir(workspaceRootAgentPath)
+        }
 
         // Forward editor mutations so SwiftUI views observing VMIDEApp repaint
         // when tabs change, content is edited, or the active tab switches.
@@ -187,6 +203,7 @@ final class VMIDEApp: VMApp, ObservableObject {
             "ide_git_cherry_pick", "ide_git_pr_create",
             // Diagnostics
             "ide_diagnostics", "ide_lint", "ide_diagnostic_add", "ide_diagnostic_clear",
+            "ide_lsp_definition",
             // Commands
             "ide_command", "ide_command_list", "ide_snippet",
         ]
@@ -391,6 +408,12 @@ final class VMIDEApp: VMApp, ObservableObject {
                     "path": h.stringProp("Filter by file path"),
                     "severity": h.stringProp("Filter: error, warning, info, hint"),
                 ]), format: format),
+            h.tool(name: "ide_lsp_definition", description: "Find where the symbol at a given position is defined. Compiler-level resolution via the language server. Mirrors lsp_definition for the ide_* namespace.",
+                schema: h.schema(properties: [
+                    "path": h.stringProp("Workspace-relative file path"),
+                    "line": h.intProp("0-indexed line number"),
+                    "character": h.intProp("0-indexed character offset (UTF-16 code units)"),
+                ], required: ["path", "line", "character"]), format: format),
             h.tool(name: "ide_lint", description: "Run built-in linters on a file or all open files",
                 schema: h.schema(properties: ["path": h.stringProp("File to lint (default: all open files)")]), format: format),
             h.tool(name: "ide_diagnostic_add", description: "Add a custom diagnostic entry",
@@ -484,32 +507,58 @@ final class VMIDEApp: VMApp, ObservableObject {
 
             // === Editor ===
             case "ide_open", "ide_create":
-                guard let path = call.arguments["path"]?.stringValue else { return err(id, "Missing path") }
+                guard let rawPath = call.arguments["path"]?.stringValue else { return err(id, "Missing path") }
                 if toolName == "ide_create" {
                     guard let content = call.arguments["content"]?.stringValue else { return err(id, "Missing content") }
+                    // Task 1 (April 2026): bare-filename creates route into
+                    // `/root/Workspace/Downloads/`. Explicitly qualified
+                    // paths (contain `/`) are honored as-is. Existing files
+                    // keep their location — an `ide_create` against a name
+                    // that already lives somewhere writes in place.
+                    let existingInfo = try? await bridge.fileInfo(rawPath)
+                    let path: String
+                    if existingInfo != nil {
+                        path = rawPath
+                    } else if rawPath.contains("/") {
+                        path = rawPath
+                    } else {
+                        path = VMFilesApp.downloadsVMPath(filename: rawPath)
+                    }
                     vmState.updateAgentStatus(.writing, task: "Creating \(path)", appID: "code", file: path)
                     try await bridge.writeFile(path, content: content)
                     snapshotCapture?.record(filePath: path, operation: "create", toolName: toolName, appID: "code", contentAfter: content)
                     let tab = editor.openTab(path: path, content: content)
                     codebaseIndexer?.didSaveFile(path: path)
+                    // Notify LSP (fire-and-forget). Silent if the LSP is
+                    // disabled, the language is unknown, or the server binary
+                    // isn't installed.
+                    await lspDidOpen(path: path, content: content)
                     let name = URL(fileURLWithPath: path).lastPathComponent
                     vmState.openWindow(appID: "code", title: name)
                     vmState.logActivity(.fileCreated, appID: "code", title: "Created \(name)")
                     vmState.refreshFileTree()
                     return ok(id, "Created \(path) (\(tab.lineCount) lines) and opened in editor")
                 } else {
+                    let path = rawPath
                     let content = try await bridge.readFile(path)
                     let tab = editor.openTab(path: path, content: content)
                     vmState.openWindow(appID: "code", title: tab.fileName)
+                    await lspDidOpen(path: path, content: content)
                     return ok(id, "Opened \(path) (\(tab.lineCount) lines, \(tab.language ?? "text"))")
                 }
 
             case "ide_close":
                 let path = call.arguments["path"]?.stringValue
                 let force = call.arguments["force"]?.boolValue ?? false
+                // Snapshot the path before close clears the tab; used for LSP
+                // didClose below.
+                let closingPath = path ?? editor.activeTab?.path
                 let result = editor.closeTab(path: path, force: force)
                 if !result.closed && result.wasDirty { return err(id, "File has unsaved changes. Use force=true to discard.") }
                 if !result.closed { return err(id, "No matching tab found.") }
+                if let closingPath {
+                    await lspDidClose(path: closingPath)
+                }
                 return ok(id, "Tab closed.")
 
             case "ide_tabs":
@@ -556,10 +605,15 @@ final class VMIDEApp: VMApp, ObservableObject {
                 vmState.updateAgentStatus(.writing, task: "Editing code", appID: "code", file: editor.activeTab?.path)
                 let result = editor.edit(oldText: old, newText: new)
                 guard result.success else { return err(id, result.error ?? "Edit failed") }
+                var diagAppendix = ""
                 if let path = editor.activeTab?.path {
                     snapshotCapture?.record(filePath: path, operation: "edit", toolName: "ide_edit", appID: "code", contentBefore: beforeContent, contentAfter: editor.activeTab?.content)
+                    if let content = editor.activeTab?.content {
+                        await lspDidChange(path: path, content: content)
+                        diagAppendix = await formatDiagnosticsForToolResult(path: path)
+                    }
                 }
-                return ok(id, "Edit applied.")
+                return ok(id, "Edit applied." + diagAppendix)
 
             case "ide_multi_edit":
                 guard let editsJSON = call.arguments["edits"]?.stringValue else { return err(id, "Missing edits") }
@@ -574,21 +628,29 @@ final class VMIDEApp: VMApp, ObservableObject {
                 let beforeContent = editor.activeTab?.content
                 vmState.updateAgentStatus(.writing, task: "Multi-edit", appID: "code", file: editor.activeTab?.path)
                 let result = editor.multiEdit(edits: edits)
+                var diagAppendix = ""
                 if let path = editor.activeTab?.path, result.applied > 0 {
                     snapshotCapture?.record(filePath: path, operation: "edit", toolName: "ide_multi_edit", appID: "code", contentBefore: beforeContent, contentAfter: editor.activeTab?.content)
+                    if let content = editor.activeTab?.content {
+                        await lspDidChange(path: path, content: content)
+                        diagAppendix = await formatDiagnosticsForToolResult(path: path)
+                    }
                 }
                 let msg = "Applied \(result.applied)/\(edits.count) edits." + (result.errors.isEmpty ? "" : "\nErrors: \(result.errors.joined(separator: "; "))")
-                return ok(id, msg)
+                return ok(id, msg + diagAppendix)
 
             case "ide_write":
                 guard let content = call.arguments["content"]?.stringValue else { return err(id, "Missing content") }
                 let beforeContent = editor.activeTab?.content
                 vmState.updateAgentStatus(.writing, task: "Rewriting file", appID: "code", file: editor.activeTab?.path)
                 guard editor.writeContent(content) else { return err(id, "No file open.") }
+                var diagAppendix = ""
                 if let path = editor.activeTab?.path {
                     snapshotCapture?.record(filePath: path, operation: "write", toolName: "ide_write", appID: "code", contentBefore: beforeContent, contentAfter: content)
+                    await lspDidChange(path: path, content: content)
+                    diagAppendix = await formatDiagnosticsForToolResult(path: path)
                 }
-                return ok(id, "File content replaced (\(content.components(separatedBy: "\n").count) lines)")
+                return ok(id, "File content replaced (\(content.components(separatedBy: "\n").count) lines)" + diagAppendix)
 
             case "ide_insert":
                 guard let line = call.arguments["line"]?.intValue,
@@ -596,10 +658,15 @@ final class VMIDEApp: VMApp, ObservableObject {
                 let beforeContent = editor.activeTab?.content
                 let result = editor.insertAtLine(line, text: text)
                 guard result.success else { return err(id, "No file open.") }
+                var diagAppendix = ""
                 if let path = editor.activeTab?.path {
                     snapshotCapture?.record(filePath: path, operation: "insert", toolName: "ide_insert", appID: "code", contentBefore: beforeContent, contentAfter: editor.activeTab?.content)
+                    if let content = editor.activeTab?.content {
+                        await lspDidChange(path: path, content: content)
+                        diagAppendix = await formatDiagnosticsForToolResult(path: path)
+                    }
                 }
-                return ok(id, "Inserted \(result.linesInserted) line(s) at line \(line)")
+                return ok(id, "Inserted \(result.linesInserted) line(s) at line \(line)" + diagAppendix)
 
             case "ide_delete_lines":
                 guard let start = call.arguments["start_line"]?.intValue,
@@ -607,10 +674,15 @@ final class VMIDEApp: VMApp, ObservableObject {
                 let beforeContent = editor.activeTab?.content
                 let result = editor.deleteLines(start: start, end: end)
                 guard result.success else { return err(id, "No file open or invalid range.") }
+                var diagAppendix = ""
                 if let path = editor.activeTab?.path {
                     snapshotCapture?.record(filePath: path, operation: "delete_lines", toolName: "ide_delete_lines", appID: "code", contentBefore: beforeContent, contentAfter: editor.activeTab?.content)
+                    if let content = editor.activeTab?.content {
+                        await lspDidChange(path: path, content: content)
+                        diagAppendix = await formatDiagnosticsForToolResult(path: path)
+                    }
                 }
-                return ok(id, "Deleted \(result.linesDeleted) lines (\(start)-\(end))")
+                return ok(id, "Deleted \(result.linesDeleted) lines (\(start)-\(end))" + diagAppendix)
 
             case "ide_save":
                 let path = call.arguments["path"]?.stringValue ?? editor.activeTab?.path
@@ -621,8 +693,10 @@ final class VMIDEApp: VMApp, ObservableObject {
                 snapshotCapture?.record(filePath: p, operation: "write", toolName: "ide_save", appID: "code", contentBefore: beforeContent, contentAfter: tab.content)
                 editor.markSaved(path: p)
                 codebaseIndexer?.didSaveFile(path: p)
+                await lspDidChange(path: p, content: tab.content)
+                let diagAppendix = await formatDiagnosticsForToolResult(path: p)
                 vmState.logActivity(.fileModified, appID: "code", title: "Saved \(p)")
-                return ok(id, "Saved \(p)")
+                return ok(id, "Saved \(p)" + diagAppendix)
 
             case "ide_save_all":
                 let dirty = editor.dirtyTabs
@@ -633,6 +707,7 @@ final class VMIDEApp: VMApp, ObservableObject {
                     snapshotCapture?.record(filePath: tab.path, operation: "write", toolName: "ide_save_all", appID: "code", contentBefore: beforeContent, contentAfter: tab.content)
                     editor.markSaved(path: tab.path)
                     codebaseIndexer?.didSaveFile(path: tab.path)
+                    await lspDidChange(path: tab.path, content: tab.content)
                     vmState.logActivity(.fileModified, appID: "code", title: "Saved \(tab.path)")
                 }
                 return ok(id, "Saved \(dirty.count) file(s).")
@@ -846,6 +921,27 @@ final class VMIDEApp: VMApp, ObservableObject {
                 if let p = path { diagnostics.clear(path: p) } else { diagnostics.clearAll() }
                 return ok(id, "Diagnostics cleared.")
 
+            case "ide_lsp_definition":
+                guard let path = call.arguments["path"]?.stringValue,
+                      let line = call.arguments["line"]?.intValue,
+                      let character = call.arguments["character"]?.intValue else {
+                    return err(id, "Missing path/line/character")
+                }
+                guard let server = languageServer else { return err(id, "Language server not available") }
+                do {
+                    var locations = try await server.definition(relativePath: path, line: line, character: character)
+                    let truncated = locations.count > 10
+                    if truncated { locations = Array(locations.prefix(10)) }
+                    if locations.isEmpty { return ok(id, "(no definition found)") }
+                    let lines = locations.map { loc -> String in
+                        "\(loc.uri):\(loc.range.start.line + 1):\(loc.range.start.character + 1)"
+                    }
+                    let body = lines.joined(separator: "\n") + (truncated ? "\n(truncated to 10)" : "")
+                    return ok(id, body)
+                } catch {
+                    return err(id, "lsp_definition failed: \(error.localizedDescription)")
+                }
+
             // === Command Palette ===
             case "ide_command":
                 guard let name = call.arguments["name"]?.stringValue else { return err(id, "Missing command name") }
@@ -926,6 +1022,7 @@ final class VMIDEApp: VMApp, ObservableObject {
             "ide_search", "ide_search_symbol",
             "ide_git_status", "ide_git_diff", "ide_git_log", "ide_git_blame",
             "ide_diagnostics", "ide_command_list",
+            "ide_lsp_definition",
             "code_view",
             "code_find_symbol", "code_search_semantic", "code_find_references", "code_call_graph",
         ]
@@ -936,4 +1033,80 @@ final class VMIDEApp: VMApp, ObservableObject {
 
     private func ok(_ id: String, _ c: String) -> ToolResultPayload { ToolResultPayload(toolCallID: id, content: c) }
     private func err(_ id: String, _ m: String) -> ToolResultPayload { ToolResultPayload(toolCallID: id, content: "Error: \(m)", isError: true) }
+
+    // MARK: - LSP forwarders
+    //
+    // These are fire-and-forget: a missing language server, disabled LSP,
+    // or unsupported language is a silent no-op. Errors from the LSP layer
+    // are logged at `.debug` so they don't clutter the activity panel for
+    // every edit in a language the user hasn't installed a server for.
+
+    private func lspDidOpen(path: String, content: String) async {
+        guard let server = languageServer else { return }
+        do {
+            try await server.didOpen(relativePath: path, text: content)
+        } catch {
+            BiscuitsLog.vm.debug("LSP didOpen failed for \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func lspDidChange(path: String, content: String) async {
+        guard let server = languageServer else { return }
+        do {
+            try await server.didChange(relativePath: path, text: content)
+        } catch {
+            BiscuitsLog.vm.debug("LSP didChange failed for \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func lspDidClose(path: String) async {
+        guard let server = languageServer else { return }
+        do {
+            try await server.didClose(relativePath: path)
+        } catch {
+            BiscuitsLog.vm.debug("LSP didClose failed for \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Poll the diagnostics cache for up to ~1s after a mutation and format
+    /// the top-10 most-severe entries as a tool-result appendix. Returns the
+    /// empty string when the LSP is disabled, the language is unknown, no
+    /// language server is wired, or no diagnostics arrive within the budget.
+    /// The marker line `--- Diagnostics (N): ---` is recognised by the chat
+    /// UI which renders the lines below it with severity-coloured chips.
+    private func formatDiagnosticsForToolResult(path: String) async -> String {
+        guard let server = languageServer else { return "" }
+        // No LSP server exists for unknown languages — skip the poll entirely
+        // so a `.txt` write doesn't pay 1s of latency.
+        guard LanguageID.from(path: path) != .unknown else { return "" }
+        // Honour the `enableLSP` master switch. When the user disables LSP at
+        // runtime the actor returns empty diagnostics, but we'd still pay the
+        // 1s poll budget — short-circuit instead.
+        let isEnabled = await server.enabled
+        guard isEnabled else { return "" }
+
+        // Poll up to 10 times at 100ms intervals (~1s total). Bail out as soon
+        // as the server publishes a non-empty diagnostic list. Empty list
+        // after the full budget = "no diagnostics for this file" — append
+        // nothing so the tool result stays terse on the happy path.
+        var diagnostics: [LSPDiagnostic] = []
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            diagnostics = await server.diagnostics(for: path)
+            if !diagnostics.isEmpty { break }
+        }
+        guard !diagnostics.isEmpty else { return "" }
+
+        // Sort most-severe first (severity rawValue: 1 = error, 4 = hint),
+        // then truncate to the top 10.
+        let top = diagnostics.sorted { $0.severity.rawValue < $1.severity.rawValue }
+            .prefix(10)
+        let lines = top.map { d -> String in
+            let line = d.range.start.line + 1
+            let col = d.range.start.character + 1
+            let trimmedMsg = d.message.replacingOccurrences(of: "\n", with: " ")
+            return "L\(line):\(col) \(d.severity.display) \(trimmedMsg)"
+        }
+        return "\n\n--- Diagnostics (\(diagnostics.count)): ---\n" + lines.joined(separator: "\n")
+    }
 }

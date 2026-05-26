@@ -355,7 +355,9 @@ private struct ImportPreviewSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(manifest.name)
                             .font(.system(size: 16, weight: .bold))
-                        Text(manifest.description)
+                        // BUG FIX (the project guardrails anti-pattern #5): cap rendered text
+                        // so a malicious manifest cannot blow up layout.
+                        Text(Self.cap(manifest.description, max: 4096))
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                         HStack(spacing: 12) {
@@ -492,6 +494,11 @@ private struct ImportPreviewSheet: View {
         case .PATCH: return .yellow
         case .DELETE: return .red
         }
+    }
+
+    fileprivate static func cap(_ s: String, max: Int) -> String {
+        if s.count <= max { return s }
+        return String(s.prefix(max)) + "…"
     }
 }
 
@@ -719,13 +726,20 @@ private struct CreateToolSheet: View {
         errorText = nil
 
         // Build a slug id from the human name. Lowercased, dashes only.
+        // BUG FIX (MEDIUM): the ASCII gating was asymmetric — letters
+        // required `isASCII` but numbers didn't, so Arabic-Indic digits,
+        // Devanagari, fullwidth digits like `１２３` slipped through. A tool
+        // named "我的工具 123" produced slug "123" while an all-CJK name
+        // collapsed to empty. Apply the same ASCII restriction to both
+        // letters and numbers so slug behavior is predictable across
+        // scripts, and surface a clearer empty-slug error.
         let slug = name
             .lowercased()
             .replacingOccurrences(of: " ", with: "-")
-            .filter { ($0.isLetter && $0.isASCII) || $0.isNumber || $0 == "-" || $0 == "_" }
+            .filter { (($0.isLetter || $0.isNumber) && $0.isASCII) || $0 == "-" || $0 == "_" }
 
         guard !slug.isEmpty else {
-            errorText = "Name must contain at least one alphanumeric character"
+            errorText = "Name must contain ASCII letters or digits (a-z, 0-9). Non-Latin characters are stripped."
             return
         }
 

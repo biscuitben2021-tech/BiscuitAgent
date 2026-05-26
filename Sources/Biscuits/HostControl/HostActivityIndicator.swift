@@ -72,9 +72,31 @@ final class HostActivityIndicator {
         }
 
         // AX returns rects in top-left origin; AppKit windows use bottom-left.
-        // Flip relative to the screen that contains the window's top-left corner.
-        let topLeft = NSPoint(x: window.frame.x, y: window.frame.y)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(topLeft) }) ?? NSScreen.main
+        // Flip relative to the screen that contains the window — for
+        // single-screen setups any corner works; for multi-screen setups
+        // we need the screen whose frame INTERSECTS the window's frame
+        // most (not just one that contains the top-left corner). A window
+        // that spans two screens with its top-left on screen 1 but most
+        // pixels on screen 2 needs screen 2's height for the Y-flip.
+        let windowRect = NSRect(
+            x: CGFloat(window.frame.x),
+            y: CGFloat(window.frame.y),
+            width: CGFloat(window.frame.width),
+            height: CGFloat(window.frame.height)
+        )
+        let screen: NSScreen? = {
+            var best: NSScreen?
+            var bestArea: CGFloat = 0
+            for s in NSScreen.screens {
+                let inter = s.frame.intersection(windowRect)
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    best = s
+                }
+            }
+            return best ?? NSScreen.main
+        }()
         let screenHeight = screen?.frame.height ?? 0
         let flippedY = screenHeight - window.frame.y - window.frame.height
 

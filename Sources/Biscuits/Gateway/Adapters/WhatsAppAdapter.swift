@@ -102,8 +102,89 @@ final class WhatsAppAdapter: PlatformAdapter {
         throw WhatsAppError.invalidResponse
     }
 
+    /// Agent-facing outbound send (tooladd4-22-4:16plan.md §2.3). Thin alias
+    /// over `sendMessage`. The outbound tool's caller validates the phone
+    /// number as E.164 before calling this.
+    func sendToPhone(phone: String, text: String) async throws -> String {
+        return try await sendMessage(chatID: phone, text: text)
+    }
+
     func sendTypingIndicator(chatID: String) async throws {
         // WhatsApp Cloud API does not support typing indicators — no-op
+    }
+
+    var supportsFileAttachments: Bool { true }
+
+    func sendFile(chatID: String, fileURL: URL, caption: String?, kind: PlatformFileKind) async throws {
+        // WhatsApp's flow is two-step: upload to /media to get a media_id,
+        // then send a message of type=image|audio|video|document referencing
+        // that media_id. media_ids are valid for ~30 days.
+        let data = try Data(contentsOf: fileURL)
+        let filename = fileURL.lastPathComponent
+        let mime = kind.mimeType(for: filename)
+
+        // Step 1: upload bytes
+        var form = MultipartFormBuilder()
+        form.appendField(name: "messaging_product", value: "whatsapp")
+        form.appendField(name: "type", value: mime)
+        form.appendFile(name: "file", filename: filename, mime: mime, data: data)
+        form.finalize()
+
+        guard let uploadURL = URL(string: "\(apiBaseURL)/\(phoneNumberID)/media") else {
+            throw WhatsAppError.invalidResponse
+        }
+        var uploadRequest = URLRequest(url: uploadURL)
+        uploadRequest.httpMethod = "POST"
+        uploadRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        uploadRequest.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+        uploadRequest.timeoutInterval = 60
+        uploadRequest.httpBody = form.body
+
+        let (uploadData, uploadResponse) = try await URLSession.shared.loggedData(
+            for: uploadRequest,
+            tool: "gateway_whatsapp",
+            risk: .gateway
+        )
+        guard let httpResp = uploadResponse as? HTTPURLResponse, httpResp.statusCode == 200,
+              let uploadJSON = try? JSONSerialization.jsonObject(with: uploadData) as? [String: Any],
+              let mediaID = uploadJSON["id"] as? String else {
+            throw WhatsAppError.invalidResponse
+        }
+
+        // Step 2: send message referencing media_id. Map our coarse `kind`
+        // to WhatsApp's message-type vocabulary. Caption is supported for
+        // image / video / document; for audio we send a follow-up text.
+        let mediaType: String = {
+            switch kind {
+            case .image:    return "image"
+            case .audio:    return "audio"
+            case .video:    return "video"
+            case .document: return "document"
+            }
+        }()
+        var mediaPayload: [String: Any] = ["id": mediaID]
+        if let caption, !caption.isEmpty, kind != .audio {
+            mediaPayload["caption"] = caption
+        }
+        if kind == .document {
+            // Help the recipient by surfacing the original filename in their
+            // chat — without this, WhatsApp shows a generic "Document".
+            mediaPayload["filename"] = filename
+        }
+        let messageBody: [String: Any] = [
+            "messaging_product": "whatsapp",
+            "to": chatID,
+            "type": mediaType,
+            mediaType: mediaPayload
+        ]
+        _ = try await apiCall(
+            method: "POST",
+            path: "/\(phoneNumberID)/messages",
+            body: messageBody
+        )
+        if let caption, !caption.isEmpty, kind == .audio {
+            _ = try? await sendMessage(chatID: chatID, text: caption)
+        }
     }
 
     func testConnection() async throws -> Bool {
@@ -121,12 +202,17 @@ final class WhatsAppAdapter: PlatformAdapter {
     /// Called by LocalServer when a POST /webhook/whatsapp arrives.
     /// Parses the incoming webhook payload and dispatches messages.
     func handleWebhook(body: Data, headers: [String: String]) async -> Bool {
-        // Verify webhook signature if app secret is configured
-        if !appSecret.isEmpty {
-            guard verifySignature(body: body, headers: headers) else {
-                BiscuitsLog.gateway.warning("WhatsApp webhook signature verification failed")
-                return false
-            }
+        // Signature verification is MANDATORY. Webhooks are the only trust
+        // boundary for inbound WhatsApp messages — an attacker who knows the
+        // public webhook URL can otherwise inject arbitrary messages if the
+        // app secret is missing. Fail closed when no secret is configured.
+        guard !appSecret.isEmpty else {
+            BiscuitsLog.gateway.error("WhatsApp webhook rejected: no app secret configured — cannot verify signature")
+            return false
+        }
+        guard verifySignature(body: body, headers: headers) else {
+            BiscuitsLog.gateway.warning("WhatsApp webhook signature verification failed")
+            return false
         }
 
         // Parse the webhook payload
@@ -169,11 +255,27 @@ final class WhatsAppAdapter: PlatformAdapter {
               let messageID = message["id"] as? String,
               let type = message["type"] as? String else { return }
 
-        // Only handle text messages for now
+        // Only handle text messages for now. For image / audio / document
+        // / video types, surface a friendly reply so the sender isn't left
+        // wondering why their photo disappeared. Stickers / reactions /
+        // location / contacts are still silently dropped — they're rarely
+        // user-intent signals and a "I can't handle this" reply for every
+        // reaction would be obnoxious.
         guard type == "text",
               let textObj = message["text"] as? [String: Any],
               let body = textObj["body"] as? String, !body.isEmpty else {
             BiscuitsLog.gateway.info("WhatsApp received non-text message type: \(type) — skipping")
+            // Send a friendly reply for the attachment kinds users
+            // actually expect a response to.
+            switch type {
+            case "image", "audio", "document", "video":
+                _ = try? await sendMessage(
+                    chatID: from,
+                    text: "I received your \(type) but I can't process attachments yet — please describe what you'd like me to help with."
+                )
+            default:
+                break
+            }
             return
         }
 
@@ -185,12 +287,24 @@ final class WhatsAppAdapter: PlatformAdapter {
             timestamp = Date()
         }
 
-        // Extract sender name from contacts metadata
+        // Extract sender name from contacts metadata. WhatsApp display
+        // names are sender-controlled, untrusted strings — they end up in
+        // the agent's system prompt, the UI, and conversation history.
+        // An attacker can inject control characters or markdown link
+        // syntax into their display name (`[click here](evil)`,
+        // newlines, RTL overrides, zero-width characters). Sanitize at
+        // adapter ingestion so the bad string never reaches downstream
+        // surfaces. Strip control + bidi-override codepoints and cap
+        // length at 64 chars — comfortably above any legitimate name
+        // and small enough that an injected name can't dominate a
+        // system-prompt block. Mirrors the sanitisation in
+        // `AgentNetworkManager.setStatus` for the same threat class.
         var senderName: String? = nil
         if let contacts = metadata["contacts"] as? [[String: Any]],
            let contact = contacts.first,
-           let profile = contact["profile"] as? [String: Any] {
-            senderName = profile["name"] as? String
+           let profile = contact["profile"] as? [String: Any],
+           let raw = profile["name"] as? String {
+            senderName = Self.sanitizeDisplayName(raw)
         }
 
         let platformMessage = PlatformMessage(
@@ -210,6 +324,56 @@ final class WhatsAppAdapter: PlatformAdapter {
 
         // Deliver to gateway
         await onMessage?(platformMessage)
+    }
+
+    /// Sanitise a sender-supplied WhatsApp display name. Strips ASCII +
+    /// Unicode control characters (NUL, BEL, ESC, etc.), bidi-override
+    /// codepoints (U+202A–U+202E, U+2066–U+2069 — used for right-to-left
+    /// trickery in chat displays), and zero-width characters (U+200B–U+200F,
+    /// U+FEFF — used to hide payloads in apparently-empty strings). Caps
+    /// length at 64 chars so a giant adversarial name cannot dominate a
+    /// system-prompt block or push other context out. Returns nil for
+    /// strings that are empty after sanitisation.
+    private static func sanitizeDisplayName(_ raw: String) -> String? {
+        var allowed = CharacterSet()
+        // Letters, numbers, punctuation, symbols, separators — everything
+        // that's normally fine in a name. Reject control / format /
+        // private-use scalars where injection lives.
+        allowed.formUnion(.letters)
+        allowed.formUnion(.decimalDigits)
+        allowed.formUnion(.punctuationCharacters)
+        allowed.formUnion(.symbols)
+        allowed.formUnion(.whitespaces)
+        // The bidi-override range (U+202A–U+202E, U+2066–U+2069) and the
+        // zero-width range (U+200B–U+200F, U+FEFF) fall under the
+        // `.symbols` and `.whitespaces` umbrella in some Unicode tables.
+        // Explicitly subtract them.
+        let bidiOverrides: [UInt32] = [
+            0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+            0x2066, 0x2067, 0x2068, 0x2069,
+            0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+            0xFEFF
+        ]
+        for cp in bidiOverrides {
+            if let scalar = Unicode.Scalar(cp) {
+                allowed.remove(scalar)
+            }
+        }
+        var cleaned = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            // Newlines and tabs are stripped — display name is a single
+            // line, no exceptions.
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" { continue }
+            if allowed.contains(scalar) {
+                cleaned.append(scalar)
+            }
+        }
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        // Cap at 64 UTF-16 chars (Telegram, Slack, Discord all converge
+        // around this size for display name caps).
+        if trimmed.count <= 64 { return trimmed }
+        return String(trimmed.prefix(64))
     }
 
     // MARK: - Read Receipts
@@ -244,16 +408,49 @@ final class WhatsAppAdapter: PlatformAdapter {
 
         let expectedHex = String(signature.dropFirst(7))
         let key = SymmetricKey(data: Data(appSecret.utf8))
-        let hmac = HMAC<SHA256>.authenticationCode(for: body, using: key)
-        let computedHex = hmac.map { String(format: "%02x", $0) }.joined()
 
-        // Constant-time comparison to prevent timing attacks
-        guard computedHex.count == expectedHex.count else { return false }
-        var match = true
-        for (a, b) in zip(computedHex.utf8, expectedHex.utf8) {
-            if a != b { match = false }
+        // Decode the expected HMAC to raw bytes so we can use CryptoKit's
+        // `isValidAuthenticationCode` — which is a true constant-time
+        // compare. The previous hand-rolled `if a != b { match = false }`
+        // loop has a data-dependent branch that a sufficiently-smart
+        // compiler can hoist into an early-exit, leaking the position of
+        // the first mismatching byte through wall-clock timing.
+        guard let expectedBytes = hexToData(expectedHex) else { return false }
+        return HMAC<SHA256>.isValidAuthenticationCode(
+            expectedBytes, authenticating: body, using: key
+        )
+    }
+
+    /// Decode a hex string to raw bytes. Returns nil on odd length or
+    /// any non-hex character.
+    private func hexToData(_ hex: String) -> Data? {
+        let chars = Array(hex.lowercased())
+        guard chars.count % 2 == 0 else { return nil }
+        var data = Data(capacity: chars.count / 2)
+        var idx = 0
+        while idx < chars.count {
+            let high = hexNibble(chars[idx])
+            let low = hexNibble(chars[idx + 1])
+            guard let h = high, let l = low else { return nil }
+            data.append((h << 4) | l)
+            idx += 2
         }
-        return match
+        return data
+    }
+
+    private func hexNibble(_ c: Character) -> UInt8? {
+        // BUG FIX (force unwrap): even though the range patterns below only
+        // match characters that should have an asciiValue, a multi-scalar
+        // grapheme cluster could in principle compare within the range and
+        // have a nil asciiValue (Character.asciiValue is nil for any cluster
+        // wider than one ASCII scalar). Use a non-trapping path instead of
+        // `c.asciiValue!` so a malformed hex byte returns nil cleanly.
+        guard let v = c.asciiValue else { return nil }
+        switch c {
+        case "0"..."9": return v - 0x30          // '0' == 0x30
+        case "a"..."f": return v - 0x61 + 10     // 'a' == 0x61
+        default: return nil
+        }
     }
 
     // MARK: - API Helpers
@@ -273,7 +470,11 @@ final class WhatsAppAdapter: PlatformAdapter {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.loggedData(
+            for: request,
+            tool: "gateway_whatsapp",
+            risk: .gateway
+        )
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw WhatsAppError.invalidResponse

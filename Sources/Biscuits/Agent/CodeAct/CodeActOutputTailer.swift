@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - CodeAct Output Tailer
 
@@ -16,6 +19,13 @@ final class CodeActOutputTailer {
     private let subject: PassthroughSubject<CodeActOutputChunk, Never>
     private var task: Task<Void, Never>?
     private var fileOffset: UInt64 = 0
+    /// BUG FIX: buffer holding bytes that were read but could not be decoded
+    /// because the read happened to land mid-multibyte UTF-8 character. The
+    /// previous implementation dropped these bytes silently while still
+    /// advancing `fileOffset`, so any non-ASCII output that straddled a poll
+    /// boundary was lost. We now prepend the partial bytes to the next poll's
+    /// data before attempting to decode.
+    private var pendingBytes: Data = Data()
     /// 50ms tail interval — fast enough to feel live in the UI without burning
     /// the main actor on a hot file-stat loop.
     private let pollIntervalNs: UInt64 = 50_000_000
@@ -53,19 +63,60 @@ final class CodeActOutputTailer {
     }
 
     private func pollOnce() async {
-        guard let handle = try? FileHandle(forReadingFrom: logURL) else {
-            return // file not created yet — first call hasn't written anything
+        // Open with O_NOFOLLOW so a symlink planted by the guest VM cannot
+        // redirect the tailer into reading arbitrary host files. On ELOOP
+        // (symlink encountered), return early — the file is no longer the
+        // executor-created log.
+        let fd = open(logURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            return // file not created yet, or symlink encountered
         }
-        defer { try? handle.close() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             try handle.seek(toOffset: fileOffset)
         } catch {
             return
         }
         let data = handle.availableData
-        if data.isEmpty { return }
+        if data.isEmpty && pendingBytes.isEmpty { return }
         fileOffset += UInt64(data.count)
-        guard let chunk = String(data: data, encoding: .utf8) else { return }
+
+        // BUG FIX: prepend any bytes left over from a previous poll that
+        // could not be decoded (e.g. read truncated mid-multibyte char).
+        var combined: Data
+        if pendingBytes.isEmpty {
+            combined = data
+        } else {
+            combined = pendingBytes
+            combined.append(data)
+            pendingBytes.removeAll(keepingCapacity: true)
+        }
+
+        // Find the largest prefix of `combined` that is valid UTF-8. Any
+        // trailing partial sequence is stashed in `pendingBytes` for the
+        // next poll so we never silently drop output.
+        var decodedChunk: String? = String(data: combined, encoding: .utf8)
+        if decodedChunk == nil && combined.count > 0 {
+            // Walk back up to 3 trailing bytes (UTF-8 sequences are at most
+            // 4 bytes long, so the partial tail can't exceed 3 bytes).
+            let maxTrim = min(3, combined.count)
+            for trim in 1...maxTrim {
+                let candidate = combined.prefix(combined.count - trim)
+                if let attempt = String(data: candidate, encoding: .utf8) {
+                    decodedChunk = attempt
+                    pendingBytes = Data(combined.suffix(trim))
+                    break
+                }
+            }
+        }
+        guard let chunk = decodedChunk else {
+            // Truly undecodable bytes — stash up to the trailing 3 so a
+            // belated continuation can complete on the next poll, but cap
+            // the pending buffer so persistently-broken output cannot grow
+            // it without bound.
+            pendingBytes = combined.count <= 4 ? combined : Data(combined.suffix(3))
+            return
+        }
 
         // The wrapper script emits one prefixed line per write:
         //     O <bytes>     for stdout

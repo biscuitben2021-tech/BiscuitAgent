@@ -13,11 +13,22 @@ final class TaskPlanner {
     /// itself before we return an empty plan.
     var repairService: StructuredOutputRepair?
 
+    /// - Important: `permissionMatrix` is nominally optional for testability,
+    ///   but production wiring MUST pass one. Without it, the planner cannot
+    ///   set `confirmationGate = true` on confirm/restricted-tier steps at
+    ///   plan-build time. `PlanExecutionEngine.executeStep` re-checks the
+    ///   matrix at dispatch time as defense in depth, so a missing matrix
+    ///   here is not a privilege-escalation hole — but it does mean every
+    ///   confirm-tier tool prompts the user at execute-time instead of at
+    ///   plan-approval-time, which is a worse UX.
     init(settingsStore: BiscuitsSettingsStore, permissionMatrix: PermissionMatrix? = nil,
          availableTools: @escaping () -> [ToolSummary]) {
         self.settingsStore = settingsStore
         self.permissionMatrix = permissionMatrix
         self.availableTools = availableTools
+        if permissionMatrix == nil {
+            BiscuitsLog.assistant.warning("TaskPlanner constructed without a PermissionMatrix — confirm-tier tools will only be gated at PlanExecutionEngine.executeStep dispatch time, not at plan-build time. Pass a matrix in production wiring.")
+        }
     }
 
     // MARK: - Plan Generation
@@ -124,6 +135,8 @@ final class TaskPlanner {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        // SSRF: settings-derived host (LLM provider URL). See audit table in
+        // SSRFGuardedFetcher.swift.
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return ExecutionPlan(goal: message, steps: [])
@@ -212,13 +225,8 @@ final class TaskPlanner {
             )
         } else {
             // Lenient brace-balance scan as legacy fallback.
-            var jsonString = text
-            if let start = text.range(of: "{"), let end = text.range(of: "}", options: .backwards) {
-                jsonString = String(text[start.lowerBound...end.upperBound])
-            }
-            if let data = jsonString.data(using: .utf8),
-               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               validate(dict).isEmpty {
+            let dict = BiscuitsGuard.safeJSONExtract(from: text)
+            if !dict.isEmpty, validate(dict).isEmpty {
                 json = dict
             }
         }
@@ -230,10 +238,57 @@ final class TaskPlanner {
         let goal = json["goal"] as? String ?? originalMessage
         let rawSteps = json["steps"] as? [[String: Any]] ?? []
 
-        let steps = rawSteps.map { raw -> PlanStep in
+        // BUG FIX: reject duplicate LLM-authored step IDs at parse time. A
+        // duplicate would collapse in `completed: Set<String>`, double-fire
+        // under `firstIndex(where:)`, and generally corrupt execution. If we
+        // detect one, fall back to auto-generated IDs for ALL steps — but
+        // then `dependsOn` references in the LLM-authored plan become
+        // dangling. The least-bad outcome is to drop `dependsOn` too, since
+        // any salvage attempt would silently change ordering. Caller will
+        // see the empty-deps fallback in the trace.
+        var seenIDs: Set<String> = []
+        var hasDuplicateID = false
+        for raw in rawSteps {
+            if let s = (raw["id"] as? String)?.trimmedBiscuitsValue, !s.isEmpty {
+                if !seenIDs.insert(s).inserted { hasDuplicateID = true; break }
+            }
+        }
+
+        // BUG FIX (MED-11): build a known-tool name set so we can validate
+        // each step's `action` against registered tools at plan-build time.
+        // Previously, a hostile or hallucinated `action` would land in the
+        // plan and only fail later at `router.execute(call)` with "Unknown
+        // tool" — the plan still reported as "ran". Reject unknown actions
+        // here so the planner returns an empty plan when the LLM
+        // hallucinates tool names.
+        let knownToolNames = Set(availableTools().map { $0.name })
+        var droppedUnknown: [String] = []
+
+        let steps = rawSteps.compactMap { raw -> PlanStep? in
+            // Pass the LLM-authored ID through verbatim. The system prompt
+            // asks the model to emit `"id": "step-1"`, `"step-2"`, etc., and
+            // `depends_on` references those same IDs. If we drop `raw["id"]`
+            // and let `PlanStep.init` generate a fresh UUID-suffixed ID, the
+            // IDs in `completed` no longer match the strings in `dependsOn`
+            // and `readySteps` can never advance past the first independent
+            // step. Normalise whitespace but otherwise keep the ID as-is.
+            // BUG FIX: when a duplicate ID was detected above, drop both the
+            // LLM ID and the LLM-authored `depends_on` for safety.
+            let rawID = (raw["id"] as? String)?.trimmedBiscuitsValue
+            let id: String? = (hasDuplicateID || rawID?.isEmpty != false) ? nil : rawID
+
             let action = raw["action"] as? String ?? "unknown"
+            // BUG FIX (MED-11): reject steps whose action is not a registered
+            // tool. Empty `knownToolNames` (no tools wired) skips validation
+            // so test harnesses without a tool catalogue still parse plans.
+            if !knownToolNames.isEmpty, !knownToolNames.contains(action) {
+                droppedUnknown.append(action)
+                return nil
+            }
             let description = raw["description"] as? String ?? ""
-            let dependsOn = raw["depends_on"] as? [String] ?? []
+            let dependsOn: [String] = hasDuplicateID
+                ? []
+                : (raw["depends_on"] as? [String] ?? [])
             let parallelGroup = raw["parallel_group"] as? String
             var confirmationGate = raw["confirmation_gate"] as? Bool ?? false
             let gateMessage = raw["gate_message"] as? String
@@ -244,6 +299,7 @@ final class TaskPlanner {
             }
 
             return PlanStep(
+                id: id,
                 action: action,
                 description: description,
                 dependsOn: dependsOn,
@@ -252,8 +308,21 @@ final class TaskPlanner {
                 gateMessage: gateMessage
             )
         }
+        if !droppedUnknown.isEmpty {
+            BiscuitsLog.assistant.warning("TaskPlanner: dropped \(droppedUnknown.count) step(s) with unknown actions: \(droppedUnknown.joined(separator: ", "), privacy: .public)")
+        }
 
-        return ExecutionPlan(goal: goal, steps: steps)
+        let plan = ExecutionPlan(goal: goal, steps: steps)
+        // BUG FIX: if the resulting plan is malformed (cycle / dangling dep),
+        // log it and return an empty plan rather than handing a stallable
+        // plan downstream. The executor would otherwise mark every step
+        // failed with the same reason — empty plan keeps the caller path
+        // identical to "planning skipped".
+        if let problem = plan.validateGraph() {
+            BiscuitsLog.assistant.error("TaskPlanner: rejecting malformed plan: \(problem)")
+            return ExecutionPlan(goal: goal, steps: [])
+        }
+        return plan
     }
 
     private func extractLLMText(_ data: Data, settings: BiscuitsSettings) throws -> String {

@@ -40,7 +40,7 @@ final class AgentNetworkToolProvider: AgentToolProvider {
                 name: "network_send_message",
                 description: "Send a text message to a network peer (another person or agent). The peer must be configured and connected. Messages are sent via the peer's platform (Telegram, Slack, etc.).",
                 schema: h.schema(properties: [
-                    "peer_id": h.stringProp("UUID of the peer to send the message to. Use network_list_peers to find peer IDs."),
+                    "peer_id": h.stringProp("Opaque peer token (e.g. peer_001) as shown in the system prompt or network_list_peers output. Raw UUIDs are also accepted for backward compatibility."),
                     "message": h.stringProp("The text message to send.")
                 ], required: ["peer_id", "message"]),
                 format: format
@@ -49,7 +49,7 @@ final class AgentNetworkToolProvider: AgentToolProvider {
                 name: "network_send_file",
                 description: "Send a file from the workspace to a network peer. The file is read from the VM filesystem and sent as a text message with the contents.",
                 schema: h.schema(properties: [
-                    "peer_id": h.stringProp("UUID of the peer to send the file to."),
+                    "peer_id": h.stringProp("Opaque peer token (e.g. peer_001) to send the file to. Raw UUIDs are also accepted for backward compatibility."),
                     "file_path": h.stringProp("Absolute path to the file in the VM workspace (e.g. /root/Workspace/report.md).")
                 ], required: ["peer_id", "file_path"]),
                 format: format
@@ -64,7 +64,7 @@ final class AgentNetworkToolProvider: AgentToolProvider {
                 name: "network_receive_messages",
                 description: "Read unread messages from network peers. Returns all pending messages and clears the queue. Optionally filter by peer ID.",
                 schema: h.schema(properties: [
-                    "peer_id": h.stringProp("Optional: UUID of a specific peer to receive messages from. Omit to get messages from all peers.")
+                    "peer_id": h.stringProp("Optional: opaque peer token (e.g. peer_001) for a specific peer to receive messages from. Omit to get messages from all peers. Raw UUIDs are also accepted for backward compatibility.")
                 ]),
                 format: format
             ),
@@ -72,7 +72,7 @@ final class AgentNetworkToolProvider: AgentToolProvider {
                 name: "network_set_status",
                 description: "Update your status text for a specific peer. The status is visible in the network dashboard and can be queried by the peer's platform (if supported).",
                 schema: h.schema(properties: [
-                    "peer_id": h.stringProp("UUID of the peer to update status for."),
+                    "peer_id": h.stringProp("Opaque peer token (e.g. peer_001) of the peer to update status for. Raw UUIDs are also accepted for backward compatibility."),
                     "status": h.stringProp("Status text (e.g. 'Working on your request', 'Task complete', 'Waiting for input').")
                 ], required: ["peer_id", "status"]),
                 format: format
@@ -106,9 +106,9 @@ final class AgentNetworkToolProvider: AgentToolProvider {
 
     private func executeSendMessage(_ input: AgentToolInput, start: Date) async -> AgentToolOutput {
         guard let peerIDStr = input.parameters["peer_id"]?.stringValue,
-              let peerID = UUID(uuidString: peerIDStr) else {
+              let peerID = bridge.resolvePeerToken(peerIDStr) else {
             return .failure(
-                .permanent("Missing or invalid 'peer_id' parameter."),
+                .permanent("Missing or invalid 'peer_id' parameter (expected opaque token like peer_001 or a known peer UUID)."),
                 metadata: .measured(start: start, toolVersion: toolVersion)
             )
         }
@@ -137,9 +137,9 @@ final class AgentNetworkToolProvider: AgentToolProvider {
 
     private func executeSendFile(_ input: AgentToolInput, start: Date) async -> AgentToolOutput {
         guard let peerIDStr = input.parameters["peer_id"]?.stringValue,
-              let peerID = UUID(uuidString: peerIDStr) else {
+              let peerID = bridge.resolvePeerToken(peerIDStr) else {
             return .failure(
-                .permanent("Missing or invalid 'peer_id' parameter."),
+                .permanent("Missing or invalid 'peer_id' parameter (expected opaque token like peer_001 or a known peer UUID)."),
                 metadata: .measured(start: start, toolVersion: toolVersion)
             )
         }
@@ -181,8 +181,16 @@ final class AgentNetworkToolProvider: AgentToolProvider {
         for peer in allPeers {
             let config = peer.config
             output += "- **\(config.displayName)** [\(peer.status.displayName)]\n"
-            output += "  ID: \(peer.id.uuidString)\n"
-            output += "  Platform: \(config.platform) | Identifier: \(config.identifier)\n"
+            // Surface the opaque token (peer_001 etc) rather than the raw
+            // UUID to align with the system prompt and avoid bleeding
+            // UUIDs into tool-result content that may be persisted to
+            // replay logs / training data / FTS5 index.
+            output += "  ID: \(bridge.opaqueToken(for: peer.id))\n"
+            // HIGH fix (deep-bug-hunt): strip config.identifier (platform-
+            // native chat/channel/user ID) from tool output to prevent PII
+            // (phone numbers, Slack channel IDs, Discord snowflakes) from
+            // leaking into replay logs, FTS5 index, and training data.
+            output += "  Platform: \(config.platform)\n"
             output += "  Role: \(config.role.displayName) — \(config.role.description)\n"
 
             let perms = config.permissions
@@ -211,8 +219,25 @@ final class AgentNetworkToolProvider: AgentToolProvider {
 
     private func executeReceiveMessages(_ input: AgentToolInput, start: Date) -> AgentToolOutput {
         let peerID: UUID?
-        if let idStr = input.parameters["peer_id"]?.stringValue, !idStr.isEmpty {
-            peerID = UUID(uuidString: idStr)
+        // BUG FIX: previously, if `peer_id` was supplied but did not parse as a
+        // valid UUID, `peerID` silently fell through to `nil` and we drained
+        // EVERY peer's messages instead of just the requested one. That is a
+        // cross-peer information leak — the caller asked for messages from
+        // peer X but received messages from peers A, B, C, … as well. Reject
+        // the call with a permanent failure when the supplied id is malformed.
+        //
+        // Accept either an opaque token (peer_001) or a raw UUID via
+        // `bridge.resolvePeerToken`. The same cross-peer leak applies:
+        // unrecognised token must hard-fail, not silently fall through.
+        if let idStr = input.parameters["peer_id"]?.stringValue,
+           !idStr.trimmedBiscuitsValue.isEmpty {
+            guard let parsed = bridge.resolvePeerToken(idStr.trimmedBiscuitsValue) else {
+                return .failure(
+                    .permanent("Invalid 'peer_id' parameter — must be an opaque peer token (peer_NNN) or a known peer UUID."),
+                    metadata: .measured(start: start, toolVersion: toolVersion)
+                )
+            }
+            peerID = parsed
         } else {
             peerID = nil
         }
@@ -229,7 +254,8 @@ final class AgentNetworkToolProvider: AgentToolProvider {
         let formatter = ISO8601DateFormatter()
         var output = "Unread Messages (\(messages.count)):\n\n"
         for msg in messages {
-            let peerName = manager.peer(for: msg.peerID)?.config.displayName ?? msg.peerID.uuidString
+            // HIGH fix (deep-bug-hunt): never echo raw UUIDs into tool output.
+            let peerName = manager.peer(for: msg.peerID)?.config.displayName ?? "peer"
             let time = formatter.string(from: msg.timestamp)
             output += "[\(time)] From: \(peerName)\n"
             output += msg.text + "\n"
@@ -246,9 +272,9 @@ final class AgentNetworkToolProvider: AgentToolProvider {
 
     private func executeSetStatus(_ input: AgentToolInput, start: Date) -> AgentToolOutput {
         guard let peerIDStr = input.parameters["peer_id"]?.stringValue,
-              let peerID = UUID(uuidString: peerIDStr) else {
+              let peerID = bridge.resolvePeerToken(peerIDStr) else {
             return .failure(
-                .permanent("Missing or invalid 'peer_id' parameter."),
+                .permanent("Missing or invalid 'peer_id' parameter (expected opaque token like peer_001 or a known peer UUID)."),
                 metadata: .measured(start: start, toolVersion: toolVersion)
             )
         }
@@ -302,5 +328,16 @@ final class AgentNetworkToolProvider: AgentToolProvider {
         default:
             return false
         }
+    }
+
+    /// AgentNetworkToolProvider definitively knows whether each tool mutates
+    /// remote peer state. `network_send_message` and `network_send_file` push
+    /// data to a peer; `network_set_status` updates the peer's view of the
+    /// agent's status (cosmetic but still a remote mutation). The router
+    /// uses this signal to escalate any `.auto` matrix rule that maps onto a
+    /// non-read-only network tool — every auto-approved tool must be
+    /// read-only by construction.
+    func reportsAuthoritativeMutationStatus(for toolName: String) -> Bool {
+        return providedToolNames.contains(toolName)
     }
 }

@@ -163,7 +163,7 @@ struct HistoryAppView: View {
     @ViewBuilder
     private func revertButtons(_ snap: EditSnapshot) -> some View {
         HStack(spacing: 6) {
-            if snap.contentBefore != nil {
+            if snap.contentBefore != nil || snap.operation == "create" {
                 Button("Revert to Before") {
                     Task {
                         try? await historyApp.revertFile(to: snap, useBefore: true)
@@ -291,9 +291,18 @@ private struct SnapshotRow: View {
 private struct DiffView: View {
     let snapshot: EditSnapshot
 
+    // BUG FIX (the project guardrails UI anti-pattern #5): cap diff line rendering so a
+    // 100k-line diff doesn't stall the layout pipeline by mounting 100k
+    // Text views inside a non-lazy VStack. LazyVStack only mounts what's
+    // visible; the cap is belt-and-suspenders for runaway diffs.
+    private static let maxDiffLines = 5000
+
     var body: some View {
         let lines = diffLines()
-        VStack(alignment: .leading, spacing: 0) {
+        // BUG FIX: switched VStack -> LazyVStack — even with a cap, mounting
+        // thousands of Text views eagerly measures every row on every
+        // re-render of the parent.
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(line.text)
                     .font(.system(.caption, design: .monospaced))
@@ -316,7 +325,10 @@ private struct DiffView: View {
         }
 
         let diff = snapshot.unifiedDiff()
-        return diff.components(separatedBy: "\n").map { line in
+        let allLines = diff.components(separatedBy: "\n")
+        let truncated = allLines.count > Self.maxDiffLines
+        let rendered = truncated ? Array(allLines.prefix(Self.maxDiffLines)) : allLines
+        var out: [DiffLine] = rendered.map { line in
             if line.hasPrefix("+++") || line.hasPrefix("---") {
                 return DiffLine(text: line, color: .secondary, bgColor: .clear)
             } else if line.hasPrefix("@@") {
@@ -329,5 +341,13 @@ private struct DiffView: View {
                 return DiffLine(text: line, color: .primary.opacity(0.7), bgColor: .clear)
             }
         }
+        if truncated {
+            out.append(DiffLine(
+                text: "[Diff truncated at \(Self.maxDiffLines) of \(allLines.count) lines]",
+                color: .orange,
+                bgColor: Color.orange.opacity(0.06)
+            ))
+        }
+        return out
     }
 }

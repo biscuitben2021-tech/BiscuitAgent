@@ -11,9 +11,21 @@ struct TerminalCommandBlock: View {
 
     /// Lines above which the output body auto-collapses.
     private let collapseThreshold = 20
+    // BUG FIX: cap rendered output size to avoid TextKit stall on huge
+    // command outputs (anti-pattern #5). The full output is preserved
+    // in `block.output` so Copy still yields the complete text.
+    private let renderedOutputCap = 32_768
 
     @State private var isExpanded: Bool = true
     @State private var isHovered: Bool = false
+
+    // BUG FIX: cached DateFormatter — `Text(timeString(...))` reruns
+    // on every parent diff; allocating a formatter each time is wasteful.
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     init(block: CommandBlockData,
          fontSize: CGFloat = 12,
@@ -158,14 +170,33 @@ struct TerminalCommandBlock: View {
     private var outputBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !block.output.isEmpty {
-                let segments = ANSIParser.parse(block.output)
+                // BUG FIX: parse the capped string, not the raw output.
+                // Otherwise a 1 MB output would still be ANSI-parsed and
+                // attributed before being shown — that's the stall.
+                let rendered = renderedOutput
+                let segments = ANSIParser.parse(rendered.text)
                 ANSIParser.renderText(segments, defaultColor: outputColor)
                     .font(.system(size: fontSize, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
+                if rendered.truncated {
+                    Text("[Truncated — use Copy for full output]")
+                        .font(.system(size: fontSize - 2, design: .monospaced))
+                        .foregroundColor(.gray.opacity(0.6))
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 4)
+                }
             }
         }
+    }
+
+    /// BUG FIX: returns the visible substring plus a truncation flag, so the
+    /// caller can render a "[Truncated]" footer when we've clipped output.
+    private var renderedOutput: (text: String, truncated: Bool) {
+        let s = block.output
+        if s.count <= renderedOutputCap { return (s, false) }
+        return (String(s.prefix(renderedOutputCap)), true)
     }
 
     // MARK: - Helpers
@@ -178,7 +209,18 @@ struct TerminalCommandBlock: View {
     }
 
     private var outputLineCount: Int {
-        block.output.components(separatedBy: "\n").count
+        // BUG FIX (the project guardrails anti-pattern #5 family): `components(separatedBy:)`
+        // allocates a full array of substrings just to read the count.
+        // On megabyte-sized outputs the parent view's body invokes this
+        // multiple times per redraw (the `if outputLineCount > ...` chevron
+        // gate plus the onAppear branch), each walking the entire string.
+        // Use `reduce` with a single newline-counting pass that does not
+        // materialise the substrings.
+        var count = 1
+        for ch in block.output.unicodeScalars where ch == "\n" {
+            count &+= 1
+        }
+        return count
     }
 
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -194,9 +236,8 @@ struct TerminalCommandBlock: View {
     }
 
     private func timeString(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f.string(from: date)
+        // BUG FIX: shared formatter — see comment on `Self.timeFormatter`.
+        return Self.timeFormatter.string(from: date)
     }
 }
 

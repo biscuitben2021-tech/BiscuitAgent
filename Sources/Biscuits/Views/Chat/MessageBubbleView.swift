@@ -17,6 +17,14 @@ struct MessageBubbleView: View {
     /// "Branch here" button that calls back with the message id so the
     /// view-model can fork the active conversation at this point.
     var onBranch: ((UUID) -> Void)? = nil
+    /// Optional regenerate-this-response callback. Read-only surfaces
+    /// (replay, sidebar) leave this nil so the button is hidden.
+    var onRegenerate: ((UUID) -> Void)? = nil
+    /// Optional edit-this-prompt callback. Read-only surfaces leave this nil.
+    var onEditPrompt: ((UUID) -> Void)? = nil
+    /// Optional trace opener for the assistant turn represented by this
+    /// message. Hidden when the message has no tool calls.
+    var onShowTrace: ((AssistantMessage) -> Void)? = nil
 
     @State private var isHovering: Bool = false
 
@@ -40,46 +48,98 @@ struct MessageBubbleView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
         .onHover { isHovering = $0 }
-        .overlay(alignment: .topTrailing) {
-            // Branch button — only meaningful for user/assistant messages,
-            // and only when the host view supplied an `onBranch` callback.
-            if let onBranch, isHovering, message.role == .user || message.role == .assistant {
-                BranchHereButton(action: { onBranch(message.id) })
-                    .padding(.trailing, 14)
-                    .transition(.opacity)
-            }
-        }
         .animation(.easeInOut(duration: 0.12), value: isHovering)
     }
 
+    private var userActions: [MessageActionBar.Action] {
+        var a: [MessageActionBar.Action] = []
+        if onEditPrompt != nil { a.append(.edit) }
+        a.append(.copy)
+        return a
+    }
+
+    private var assistantActions: [MessageActionBar.Action] {
+        var a: [MessageActionBar.Action] = [.copy]
+        if onShowTrace != nil, message.hasToolCalls { a.append(.trace) }
+        if onBranch != nil { a.append(.branch) }
+        if onRegenerate != nil { a.append(.regenerate) }
+        return a
+    }
+
+    private func handleAction(_ action: MessageActionBar.Action) {
+        switch action {
+        case .copy: copyMessageToClipboard(message.text)
+        case .branch: onBranch?(message.id)
+        case .regenerate: onRegenerate?(message.id)
+        case .edit: onEditPrompt?(message.id)
+        case .trace: onShowTrace?(message)
+        }
+    }
+
+    private func copyMessageToClipboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
     private var userBubble: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(message.text)
-                .font(.system(size: 13))
-                .foregroundColor(.white)
+        // BUG FIX (the project guardrails UI anti-pattern #5): user messages can be very
+        // large when pasted (file contents, logs, etc.) — and this bubble
+        // ALSO renders for ReplayView, where on-disk conversations could
+        // hold megabytes of pasted content. An unbounded `Text(message.text)`
+        // forces SwiftUI to measure the whole string via TextKit, stalling
+        // layout and blanking the pane. Cap the preview at 64 KB; the user
+        // can still copy the full text via `textSelection`'s context menu
+        // because the cap text remains selectable up to the cap, and the
+        // full original `message.text` is preserved in the model.
+        let userTextCap = 65_536
+        let rendered: String = message.text.count <= userTextCap
+            ? message.text
+            : String(message.text.prefix(userTextCap)) + "\n\n[Preview truncated — \(message.text.count) chars total. Open the main chat pane for the full message.]"
+        return VStack(alignment: .trailing, spacing: 2) {
+            Text(rendered)
+                .font(DesignSystem.body(size: 17))
+                .foregroundColor(DesignSystem.primaryText)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.blue, in: RoundedRectangle(cornerRadius: 14))
+                .background(DesignSystem.accentTerracotta.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
                 .textSelection(.enabled)
             Text(timeString)
                 .font(.system(size: 9))
                 .foregroundColor(.secondary.opacity(0.6))
+            MessageActionBar(actions: userActions) { act in
+                handleAction(act)
+            }
+            .opacity(isHovering ? 1 : 0)
+            .allowsHitTesting(isHovering)
         }
     }
-
-    /// Shadow-mode marker stamped onto the message metadata at append time.
-    /// When true, tool-call cards and tool-result bubbles render with a gray
-    /// dashed border and a "(would have)" prefix so the user can immediately
-    /// tell that nothing actually happened.
-    private var isShadow: Bool { message.metadata?.wasShadow == true }
 
     private var assistantBubble: some View {
         VStack(alignment: .leading, spacing: 2) {
             VStack(alignment: .leading, spacing: 6) {
                 if !message.text.isEmpty {
-                    Text(message.text)
-                        .font(.system(size: 13))
+                    // BUG FIX (the project guardrails UI anti-pattern #5): an unbounded
+                    // `Text(message.text)` forces SwiftUI to measure the whole
+                    // string via TextKit, even inside a bubble that scrolls.
+                    // Assistant messages that quote large tool outputs can
+                    // reach tens or hundreds of KB; at that point layout
+                    // stalls and the pane goes blank. ChatView's primary
+                    // assistant row caps at 64 KB (ChatView.swift:960) — this
+                    // secondary render path (ReplayView + ChatSidebarView)
+                    // must do the same. `textSelection(.enabled)` still lets
+                    // the user copy the truncated text; the context menu
+                    // below the render isn't available here, but the user
+                    // can always view the full message in the main chat pane.
+                    let assistantTextCap = 65_536
+                    let rendered: String = message.text.count <= assistantTextCap
+                        ? message.text
+                        : String(message.text.prefix(assistantTextCap)) + "\n\n[Preview truncated — \(message.text.count) chars total. Open the main chat pane for the full message.]"
+                    Text(rendered)
+                        .font(DesignSystem.body(size: 17))
+                        .foregroundColor(DesignSystem.primaryText)
                         .textSelection(.enabled)
                 } else if !message.hasToolCalls {
                     // Fallback: a fully empty assistant message would otherwise render
@@ -103,49 +163,24 @@ struct MessageBubbleView: View {
                             )
                         } else {
                             HStack(spacing: 4) {
-                                Image(systemName: isShadow ? "eye.slash" : "wrench.and.screwdriver")
+                                Image(systemName: "wrench.and.screwdriver")
                                     .font(.caption2)
-                                if isShadow {
-                                    Text("(would have) ")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        + Text(call.name)
-                                        .font(.system(size: 11, design: .monospaced))
-                                } else {
-                                    Text(call.name)
-                                        .font(.system(size: 11, design: .monospaced))
-                                }
+                                Text(call.name)
+                                    .font(.system(size: 11, design: .monospaced))
                             }
-                            .foregroundColor(isShadow ? .secondary : Color(hex: "#C89B3C"))
+                            .foregroundColor(DesignSystem.accent)
                             .padding(4)
                             .background(
-                                (isShadow ? Color.gray.opacity(0.08) : Color(hex: "#C89B3C").opacity(0.1)),
+                                DesignSystem.accent.opacity(0.10),
                                 in: RoundedRectangle(cornerRadius: 4)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .strokeBorder(
-                                        Color.gray.opacity(isShadow ? 0.7 : 0),
-                                        style: StrokeStyle(lineWidth: 1, dash: [4])
-                                    )
                             )
                         }
                     }
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color(.controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                // Dashed gray border around the entire assistant bubble when this
-                // turn was produced under shadow mode — visible at a glance even
-                // when the bubble has no tool calls (e.g. the model just narrates
-                // what it would have done).
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(
-                        Color.gray.opacity(isShadow ? 0.6 : 0),
-                        style: StrokeStyle(lineWidth: 1, dash: [4])
-                    )
-            )
+            .padding(.vertical, 6)
+            .background(DesignSystem.raisedCanvas, in: RoundedRectangle(cornerRadius: 12))
 
             HStack(spacing: 4) {
                 Text(timeString)
@@ -168,7 +203,7 @@ struct MessageBubbleView: View {
                 if let meta = message.metadata, let cost = meta.costUSD, cost > 0 {
                     Text(cost.biscuitsCostString)
                         .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(Color(hex: "#C89B3C").opacity(0.7))
+                        .foregroundColor(DesignSystem.accent.opacity(0.7))
                 }
                 // Grounding pill — green checkmark when the verifier confirmed
                 // every factual claim, red exclamation when one or more claims
@@ -178,6 +213,12 @@ struct MessageBubbleView: View {
                     groundingPill(status: status)
                 }
             }
+
+            MessageActionBar(actions: assistantActions) { act in
+                handleAction(act)
+            }
+            .opacity(isHovering ? 1 : 0)
+            .allowsHitTesting(isHovering)
         }
     }
 
@@ -232,16 +273,9 @@ struct MessageBubbleView: View {
             VStack(alignment: .leading, spacing: 2) {
                 if let result = message.toolResult {
                     HStack(spacing: 4) {
-                        Image(systemName: isShadow
-                                ? "eye.slash"
-                                : (result.isError ? "exclamationmark.triangle" : "checkmark.circle"))
+                        Image(systemName: result.isError ? "exclamationmark.triangle" : "checkmark.circle")
                             .font(.caption2)
-                            .foregroundColor(isShadow ? .secondary : (result.isError ? .red : .green))
-                        if isShadow {
-                            Text("(would have)")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
+                            .foregroundColor(result.isError ? .red : .green)
                         if let app = message.metadata?.appUsed {
                             Text(app)
                                 .font(.system(size: 10, weight: .medium))
@@ -255,31 +289,41 @@ struct MessageBubbleView: View {
                     .lineLimit(6)
             }
             .padding(8)
-            .background(
-                (isShadow ? Color.gray.opacity(0.06) : Color.green.opacity(0.05)),
-                in: RoundedRectangle(cornerRadius: 8)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(
-                        Color.gray.opacity(isShadow ? 0.7 : 0),
-                        style: StrokeStyle(lineWidth: 1, dash: [4])
-                    )
-            )
+            .background(Color.green.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
         }
     }
 
     private var systemBubble: some View {
-        Text(message.text)
-            .font(.system(size: 12).italic())
-            .foregroundColor(.secondary)
+        // BUG FIX (the project guardrails UI anti-pattern #5): system messages are
+        // normally short but nothing guarantees that — error notes can
+        // include full stack traces. Cap at 8 KB which is more than
+        // enough for any reasonable system note. Anything larger gets
+        // truncated rather than gating the entire view's layout.
+        let systemTextCap = 8_192
+        let rendered: String = message.text.count <= systemTextCap
+            ? message.text
+            : String(message.text.prefix(systemTextCap)) + "\n\n[Preview truncated — \(message.text.count) chars total.]"
+        return Text(rendered)
+            .font(DesignSystem.specKicker())
+            .foregroundColor(DesignSystem.secondaryText)
             .padding(.vertical, 4)
     }
 
-    private var timeString: String {
+    // BUG FIX: `MessageBubbleView.body` re-evaluates on every `message`
+    // mutation. During streaming the live assistant bubble's text grows
+    // token-by-token, so `body` (and any computed property it reads)
+    // fires ~40×/sec. Allocating a fresh `DateFormatter` inside the
+    // computed `timeString` getter pulled ICU resources lazily every
+    // call — visible as a tall allocation bar in Instruments. Hoist to
+    // a static so every render shares one formatter.
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "h:mm a"
-        return f.string(from: message.timestamp)
+        return f
+    }()
+
+    private var timeString: String {
+        MessageBubbleView.timeFormatter.string(from: message.timestamp)
     }
 }
 
@@ -333,7 +377,7 @@ private struct SubAgentTaskCallView: View {
                     }
                     Spacer(minLength: 4)
                 }
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -382,10 +426,10 @@ private struct SubAgentTaskCallView: View {
             }
         }
         .padding(6)
-        .background(Color(hex: "#C89B3C").opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .background(DesignSystem.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .stroke(Color(hex: "#C89B3C").opacity(0.25), lineWidth: 0.5)
+                .stroke(DesignSystem.accent.opacity(0.25), lineWidth: 0.5)
         )
         .onAppear { refreshChildren(); subscribeIfNeeded() }
         .onDisappear { subscription?.cancel(); subscription = nil }
@@ -577,7 +621,7 @@ private struct WideResearchCallView: View {
                     }
                     Spacer(minLength: 4)
                 }
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -620,10 +664,10 @@ private struct WideResearchCallView: View {
             }
         }
         .padding(6)
-        .background(Color(hex: "#C89B3C").opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .background(DesignSystem.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .stroke(Color(hex: "#C89B3C").opacity(0.25), lineWidth: 0.5)
+                .stroke(DesignSystem.accent.opacity(0.25), lineWidth: 0.5)
         )
         .onAppear { refreshChildren(); subscribeIfNeeded() }
         .onDisappear { subscription?.cancel(); subscription = nil }
@@ -635,7 +679,7 @@ private struct WideResearchCallView: View {
             HStack(spacing: 4) {
                 Image(systemName: "rectangle.split.3x1.fill")
                     .font(.system(size: 9))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 Text(bucket.label)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.primary.opacity(0.85))
@@ -805,7 +849,7 @@ private struct CodeActCallView: View {
                     }
                     Spacer(minLength: 4)
                 }
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -818,7 +862,18 @@ private struct CodeActCallView: View {
                                 .font(.system(size: 8, weight: .bold))
                                 .foregroundColor(.secondary)
                             ScrollView(.horizontal, showsIndicators: false) {
-                                Text(code)
+                                // the project guardrails anti-pattern #5: cap unbounded
+                                // LLM-controlled text inside the horizontal
+                                // scroll. Inside a ScrollView SwiftUI still
+                                // measures the child's intrinsic width via
+                                // TextKit — a multi-hundred-KB CodeAct block
+                                // would stall the layout pipeline and blank
+                                // the pane.
+                                let codeCap = 32_768
+                                let renderedCode = code.count <= codeCap
+                                    ? code
+                                    : String(code.prefix(codeCap)) + "\n\n[Code truncated — \(code.count) chars total. Use Copy for full.]"
+                                Text(renderedCode)
                                     .font(.system(size: 11, design: .monospaced))
                                     .textSelection(.enabled)
                                     .padding(6)
@@ -874,10 +929,10 @@ private struct CodeActCallView: View {
             }
         }
         .padding(6)
-        .background(Color(hex: "#C89B3C").opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .background(DesignSystem.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .stroke(Color(hex: "#C89B3C").opacity(0.25), lineWidth: 0.5)
+                .stroke(DesignSystem.accent.opacity(0.25), lineWidth: 0.5)
         )
         .onAppear { refreshChildren(); subscribeIfNeeded() }
         .onDisappear { subscription?.cancel(); subscription = nil }
@@ -965,6 +1020,8 @@ private struct CodeActCallView: View {
 /// Small floating button rendered on hover over any user/assistant message.
 /// Tapping it branches the active conversation at this message — see
 /// `ChatViewModel.branchConversation(at:)`.
+/// Deprecated: superseded by `MessageActionBar`. Retained as a standalone
+/// building block in case a future surface wants the pill style.
 struct BranchHereButton: View {
     let action: () -> Void
 
@@ -981,11 +1038,82 @@ struct BranchHereButton: View {
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(
                 Capsule()
-                    .stroke(Color(hex: "#C89B3C").opacity(0.4), lineWidth: 0.5)
+                    .stroke(DesignSystem.accent.opacity(0.4), lineWidth: 0.5)
             )
-            .foregroundColor(Color(hex: "#C89B3C"))
+            .foregroundColor(DesignSystem.accent)
         }
         .buttonStyle(.plain)
         .help("Fork the conversation here and explore an alternative")
+    }
+}
+
+// MARK: - Message Action Bar
+
+/// Tight horizontal row of icon-only buttons rendered under a chat message on
+/// hover. Visual style matches the Claude UI: ~14pt SF Symbols, muted color,
+/// per-button hover highlight.
+struct MessageActionBar: View {
+    enum Action: Identifiable {
+        case copy, branch, regenerate, edit, trace
+        var id: String {
+            switch self {
+            case .copy: return "copy"
+            case .branch: return "branch"
+            case .regenerate: return "regenerate"
+            case .edit: return "edit"
+            case .trace: return "trace"
+            }
+        }
+        var systemImage: String {
+            switch self {
+            case .copy: return "doc.on.doc"
+            case .branch: return "arrow.triangle.branch"
+            case .regenerate: return "arrow.clockwise"
+            case .edit: return "pencil"
+            case .trace: return "chart.bar.doc.horizontal"
+            }
+        }
+        var help: String {
+            switch self {
+            case .copy: return "Copy"
+            case .branch: return "Branch"
+            case .regenerate: return "Regenerate"
+            case .edit: return "Edit"
+            case .trace: return "Trace"
+            }
+        }
+    }
+
+    let actions: [Action]
+    let onAction: (Action) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(actions) { action in
+                MessageActionIconButton(action: action, onTap: { onAction(action) })
+            }
+        }
+    }
+}
+
+private struct MessageActionIconButton: View {
+    let action: MessageActionBar.Action
+    let onTap: () -> Void
+    @State private var hovered: Bool = false
+
+    var body: some View {
+        Button(action: onTap) {
+            Image(systemName: action.systemImage)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 22, height: 22)
+                .foregroundColor(hovered ? DesignSystem.ink : DesignSystem.muted)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(hovered ? DesignSystem.ink.opacity(0.06) : .clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(action.help)
+        .onHover { hovered = $0 }
     }
 }

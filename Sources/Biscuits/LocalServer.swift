@@ -57,6 +57,10 @@ final class LocalServer: ObservableObject {
 
     private static let maxPairingAttemptsPerMinute = 5
     private static let pairingLockoutDuration: TimeInterval = 300 // 5 minutes
+    /// Hard cap on distinct IPs tracked. An attacker spraying from varied
+    /// source IPs on a noisy LAN could otherwise grow these dicts without
+    /// bound over a long-running daemon. (Third-pass bug hunt R4.)
+    private static let maxPairingTrackingEntries = 1024
 
     /// CORS: only the local web client origin is allowed. Built dynamically
     /// from the server's own address so the web client served at `/` can
@@ -92,10 +96,32 @@ final class LocalServer: ObservableObject {
         let cutoff = now.addingTimeInterval(-60)
         pairingAttempts[ip] = pairingAttempts[ip]?.filter { $0 > cutoff }
 
+        // Age out empty buckets so the dict doesn't leak one entry per probed IP.
+        if pairingAttempts[ip]?.isEmpty == true {
+            pairingAttempts.removeValue(forKey: ip)
+        }
+
         // If over limit, lock out
         if pairingAttempts[ip, default: []].count >= Self.maxPairingAttemptsPerMinute {
             pairingLockouts[ip] = now.addingTimeInterval(Self.pairingLockoutDuration)
             BiscuitsLog.assistant.warning("Pairing rate limit exceeded for IP \(ip) — locked out for 5 minutes")
+        }
+
+        // Drop expired lockouts so that dict also bounds naturally.
+        pairingLockouts = pairingLockouts.filter { $0.value > now }
+
+        // Hard cap as a last line of defense against a spray attack.
+        // Why: bounds memory under any distribution — the stats we drop here
+        // are the OLDEST entries, which is a safe approximation of LFU for
+        // a sliding-60s rate limiter.
+        if pairingAttempts.count > Self.maxPairingTrackingEntries {
+            let ordered = pairingAttempts
+                .map { (ip: $0.key, newest: $0.value.max() ?? .distantPast) }
+                .sorted { $0.newest < $1.newest }
+            let evictCount = pairingAttempts.count - Self.maxPairingTrackingEntries
+            for entry in ordered.prefix(evictCount) {
+                pairingAttempts.removeValue(forKey: entry.ip)
+            }
         }
     }
 
@@ -216,24 +242,91 @@ final class LocalServer: ObservableObject {
         }
     }
 
+    /// Maximum total HTTP request size (headers + body). Prevents a malicious
+    /// client from keeping the socket open and streaming infinite bytes.
+    /// Picked to comfortably accommodate webhook payloads (Meta Cloud API
+    /// messages are capped around 128 KB).
+    nonisolated private static let maxHTTPRequestSize = 2 * 1024 * 1024 // 2 MB
+
     private func readHTTPRequest(_ connection: NWConnection) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, error in
-            guard let self, let data, error == nil else {
+        readHTTPRequestRecursive(connection, accumulated: Data())
+    }
+
+    /// Accumulate HTTP request bytes across multiple `receive` calls until
+    /// the full body (per Content-Length) has arrived. A single `receive`
+    /// call returns only one TCP chunk (~MTU-sized), so webhook POSTs larger
+    /// than a single segment were previously truncated — and truncated
+    /// bodies fail HMAC signature verification on WhatsApp/Slack webhooks
+    /// and fail JSON parse on any sizeable payload.
+    private func readHTTPRequestRecursive(_ connection: NWConnection, accumulated: Data) {
+        if accumulated.count > Self.maxHTTPRequestSize {
+            connection.cancel()
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            guard error == nil else {
                 connection.cancel()
+                return
+            }
+            var buffer = accumulated
+            if let data, !data.isEmpty {
+                buffer.append(data)
+            }
+
+            // Have we received the full header block yet?
+            let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+            guard let headerEnd = buffer.range(of: headerTerminator) else {
+                if isComplete || (data?.isEmpty ?? true) {
+                    connection.cancel()
+                    return
+                }
+                self.readHTTPRequestRecursive(connection, accumulated: buffer)
                 return
             }
 
-            guard let requestString = String(data: data, encoding: .utf8) else {
+            // Parse headers-only slice to find Content-Length.
+            let headerData = buffer.subdata(in: 0..<headerEnd.lowerBound)
+            guard let headerString = String(data: headerData, encoding: .utf8) else {
                 connection.cancel()
                 return
             }
+            let bodyStart = headerEnd.upperBound
+            let expectedBodyLength = Self.parseContentLength(headerString)
+            // Oversized Content-Length sentinel from parseContentLength.
+            // Cancel rather than clamp (prevents request smuggling).
+            if expectedBodyLength < 0 {
+                connection.cancel()
+                return
+            }
+            let haveBodyLength = buffer.count - bodyStart
+
+            if haveBodyLength < expectedBodyLength {
+                if isComplete {
+                    connection.cancel()
+                    return
+                }
+                self.readHTTPRequestRecursive(connection, accumulated: buffer)
+                return
+            }
+
+            // Extract the body as raw bytes (NOT re-encoded via String) so
+            // HMAC signatures and binary-ish payloads verify against the
+            // actual wire bytes.
+            let bodyData: Data? = expectedBodyLength > 0
+                ? buffer.subdata(in: bodyStart..<(bodyStart + expectedBodyLength))
+                : nil
+            // The request string only needs headers for parsing — keep it
+            // scoped to the header block so we don't spend CPU round-tripping
+            // a large body through String.
+            let requestString = headerString
 
             let ip = Self.remoteIP(from: connection)
 
             // Hop to MainActor for all the parsing/dispatch work since
             // LocalServer is MainActor-isolated.
             Task { @MainActor in
-                let request = self.parseHTTPRequest(requestString, rawData: data)
+                let request = self.parseHTTPRequest(requestString, bodyData: bodyData)
 
                 // Check for WebSocket upgrade
                 if request.isWebSocketUpgrade {
@@ -245,6 +338,35 @@ final class LocalServer: ObservableObject {
                 self.sendHTTPResponse(connection, response: response)
             }
         }
+    }
+
+    /// Parse Content-Length out of a raw HTTP header block. Returns 0 if
+    /// absent, malformed, or negative. Returns -1 if the declared length
+    /// exceeds `maxHTTPRequestSize` so the caller can cancel the connection
+    /// instead of silently clamping.
+    ///
+    /// BUG FIX (audit 15, MEDIUM): the previous `min(n, maxHTTPRequestSize)`
+    /// silently clamped an oversized Content-Length. That's a request-smuggling
+    /// adjacency: a client declaring `Content-Length: 10000000` with a 2 MB
+    /// body followed by a second pipelined request would have the second
+    /// request's bytes decoded as the first request's body tail because only
+    /// 2 MB of body were consumed. Returning -1 here lets the caller cancel
+    /// the connection outright, matching RFC 7230 §3.3.3 which says an
+    /// oversized Content-Length is a hard protocol error.
+    nonisolated private static func parseContentLength(_ headerBlock: String) -> Int {
+        for line in headerBlock.components(separatedBy: "\r\n") {
+            guard let colon = line.range(of: ":") else { continue }
+            let key = line[line.startIndex..<colon.lowerBound].lowercased()
+            if key == "content-length" {
+                let value = line[colon.upperBound...].trimmingCharacters(in: .whitespaces)
+                if let n = Int(value), n >= 0 {
+                    if n > maxHTTPRequestSize { return -1 }
+                    return n
+                }
+                return 0
+            }
+        }
+        return 0
     }
 
     // MARK: - HTTP Request Parsing
@@ -318,7 +440,11 @@ final class LocalServer: ObservableObject {
         }
     }
 
-    private func parseHTTPRequest(_ raw: String, rawData: Data) -> HTTPRequest {
+    /// Parse an HTTP request. `raw` is the header block only (parsed as UTF-8
+     /// text); `bodyData` is the raw wire bytes of the request body (NOT passed
+     /// through String, so HMAC signatures on webhook payloads verify against
+     /// the actual bytes and binary/null-byte payloads survive intact).
+    private func parseHTTPRequest(_ raw: String, bodyData: Data?) -> HTTPRequest {
         let lines = raw.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
             return HTTPRequest(method: "GET", path: "/", headers: [:], body: nil, queryParams: [:])
@@ -345,27 +471,26 @@ final class LocalServer: ObservableObject {
         }
 
         // Parse headers
+        // BUG FIX: previously matched on `": "` (colon + space) which
+        // skipped headers without OWS (`Content-Length:123`). RFC 7230
+        // permits zero OWS between the colon and value, so a non-conforming-
+        // but-legal client (or a webhook delivering a signature header that
+        // omits the space) would silently lose the header — which on the
+        // Slack/Meta verification path means signature checks fail closed
+        // and the legitimate webhook is rejected. Split on the first `:`
+        // instead and trim leading whitespace per RFC 7230 §3.2.4.
         var headers: [String: String] = [:]
         for i in 1..<lines.count {
             let line = lines[i]
             if line.isEmpty { break }
-            if let colonRange = line.range(of: ": ") {
-                let key = String(line[line.startIndex..<colonRange.lowerBound]).lowercased()
-                let value = String(line[colonRange.upperBound...])
-                headers[key] = value
-            }
+            guard let colonIdx = line.firstIndex(of: ":") else { continue }
+            let key = String(line[line.startIndex..<colonIdx]).lowercased()
+            let rawValue = String(line[line.index(after: colonIdx)...])
+            let value = rawValue.trimmingCharacters(in: .whitespaces)
+            headers[key] = value
         }
 
-        // Parse body (after empty line)
-        var body: Data?
-        if let headerEndRange = raw.range(of: "\r\n\r\n") {
-            let bodyString = String(raw[headerEndRange.upperBound...])
-            if !bodyString.isEmpty {
-                body = bodyString.data(using: .utf8)
-            }
-        }
-
-        return HTTPRequest(method: method, path: path, headers: headers, body: body, queryParams: queryParams)
+        return HTTPRequest(method: method, path: path, headers: headers, body: bodyData, queryParams: queryParams)
     }
 
     // MARK: - HTTP Routing
@@ -399,6 +524,20 @@ final class LocalServer: ObservableObject {
             return await handlePairing(request)
         }
 
+        // Webhook endpoints (no pairing-token auth). External platforms
+        // (Meta/WhatsApp, Slack, Telegram, Discord) authenticate with their
+        // own signature headers, not Biscuits pairing tokens. Each adapter
+        // MUST verify the platform-specific signature inside its handler —
+        // that is the only trust boundary for inbound webhook traffic.
+        if request.path.hasPrefix("/webhook/") {
+            let platform = String(request.path.dropFirst("/webhook/".count))
+            if request.method == "POST" {
+                return await handleWebhook(platform: platform, request: request)
+            } else if request.method == "GET" {
+                return await handleWebhookVerification(platform: platform, request: request)
+            }
+        }
+
         // All other API endpoints require a valid pairing token
         guard let token = request.authToken,
               let pairing = pairingManager,
@@ -428,13 +567,6 @@ final class LocalServer: ObservableObject {
             return handleCancel()
         case ("GET", "/api/status"):
             return handleStatus()
-        // Webhook routes for platform adapters (WhatsApp, Slack, etc.)
-        case ("POST", let path) where path.hasPrefix("/webhook/"):
-            let platform = String(path.dropFirst("/webhook/".count))
-            return await handleWebhook(platform: platform, request: request)
-        case ("GET", let path) where path.hasPrefix("/webhook/"):
-            let platform = String(path.dropFirst("/webhook/".count))
-            return await handleWebhookVerification(platform: platform, request: request)
         default:
             return .notFound()
         }
@@ -509,11 +641,19 @@ final class LocalServer: ObservableObject {
     }
 
     private func handleStatus() -> HTTPResponse {
+        // MEDIUM fix (M2, 2026-05-18 core-services audit): drop the cert
+        // fingerprint from the default `/api/status` payload. Every paired
+        // peer was previously handed the TLS fingerprint they use to pin
+        // the self-signed cert — a compromised paired device (or a leaked
+        // pairing token from one phone) handed the attacker exactly the
+        // identity primitive needed to spoof THIS server to a different
+        // phone on a different network. The fingerprint is only useful at
+        // first-pair (the QR code carries it inline) and on explicit user
+        // request; ad-hoc reads have no legitimate use.
         let status: [String: Any] = [
             "name": chatVM?.assistantName ?? "Biscuits",
             "isProcessing": chatVM?.isProcessing ?? false,
-            "paired": true,
-            "certFingerprint": certFingerprint ?? ""
+            "paired": true
         ]
         return .json(try? JSONSerialization.data(withJSONObject: status))
     }
@@ -528,6 +668,20 @@ final class LocalServer: ObservableObject {
 
         switch platform {
         case "whatsapp":
+            // CRITICAL fix (C3, 2026-05-18 core-services audit): verify the
+            // WhatsApp X-Hub-Signature-256 HMAC at the SERVER layer BEFORE
+            // dispatching to the adapter. The adapter performs its own HMAC
+            // check too, but Slack adopts a two-tier model where both server
+            // and adapter verify; without symmetric server-side verification
+            // here, any future regression that silently bypasses the
+            // adapter's check (missing secret fallback, refactor flipping
+            // verification to non-mandatory mode, etc.) would let any LAN
+            // peer inject arbitrary chat messages through `/webhook/whatsapp`.
+            // The server-side check fails closed when `whatsAppAppSecret`
+            // is unconfigured.
+            guard verifyWhatsAppSignature(request: request) else {
+                return .json("{\"error\":\"invalid whatsapp signature\"}".data(using: .utf8), status: 401)
+            }
             // Route to WhatsApp adapter's handleWebhook
             if let adapter = gateway.adapters["whatsapp"] as? WhatsAppAdapter {
                 let success = await adapter.handleWebhook(body: body, headers: request.headers)
@@ -538,15 +692,60 @@ final class LocalServer: ObservableObject {
                 }
             }
             return .json("{\"error\":\"whatsapp adapter not active\"}".data(using: .utf8), status: 503)
-        default:
-            // Other webhook platforms — acknowledge receipt
+        case "wecom":
+            // Route to WeChat Work adapter. Unlike Meta/Slack, the
+            // signature lives in the URL query string (`msg_signature`,
+            // `timestamp`, `nonce`) — not headers. The adapter's
+            // handleWebhook does AES-CBC decrypt + SHA1 verify itself.
+            if let adapter = gateway.adapters["wecom"] as? WeChatWorkAdapter {
+                let success = await adapter.handleWebhook(body: body, query: request.queryParams)
+                if success {
+                    // WeCom expects an empty 200 (or "success") body.
+                    return HTTPResponse(status: 200, statusText: "OK",
+                                        headers: ["Content-Type": "text/plain"],
+                                        body: Data("success".utf8))
+                } else {
+                    return .json("{\"error\":\"webhook processing failed\"}".data(using: .utf8), status: 400)
+                }
+            }
+            return .json("{\"error\":\"wecom adapter not active\"}".data(using: .utf8), status: 503)
+        case "slack":
+            // BUG FIX (2026-05-18 audit, MEDIUM hardening): previously fell
+            // through to the `default` arm, which 200-acked any unauthenticated
+            // POST to `/webhook/slack` without HMAC verification. No body
+            // dispatch was wired so the immediate impact was zero, but any
+            // future caller adding a slack body-dispatch arm would have
+            // inherited the missing gate. Verify the Slack signing-secret
+            // HMAC over the raw body BEFORE any further work, and reject
+            // unsigned/forged requests with 401.
+            guard verifySlackSignature(request: request) else {
+                return .json("{\"error\":\"invalid slack signature\"}".data(using: .utf8), status: 401)
+            }
+            // Slack adapter today runs in Socket Mode (no HTTP webhook
+            // delivery). Signature verified — ack receipt. When/if a future
+            // adapter arm wires HTTP event delivery, dispatch the verified
+            // body to it here.
             return .json("{\"status\":\"ok\"}".data(using: .utf8))
+        default:
+            // BUG FIX (2026-05-18 audit, MEDIUM hardening): previously
+            // 200-acked any platform name as `{"status":"ok"}`. That's a
+            // silent rubber stamp for arbitrary unauthenticated POSTs and
+            // hides typos in webhook URL configs. Surface unknown platforms
+            // as 404 so the operator sees the misconfig and so an attacker
+            // can't shop platform names looking for a soft target.
+            return .json("{\"error\":\"unknown platform\"}".data(using: .utf8), status: 404)
         }
     }
 
     /// Stored secrets for webhook verification. Set via gateway configuration.
     var whatsAppVerifyToken: String?
     var slackSigningSecret: String?
+    /// WhatsApp app secret for HMAC verification of incoming webhook POSTs
+    /// (X-Hub-Signature-256). Distinct from `whatsAppVerifyToken` which is
+    /// only used for the GET-challenge dance during webhook subscription.
+    /// Configure via the gateway bootstrap (cross-folder dependency, see
+    /// `Fixed-CoreServices.md` follow-up notes).
+    var whatsAppAppSecret: String?
 
     /// Verify a Slack request signature per the Slack Signing Secrets spec.
     /// Returns true if the `X-Slack-Signature` header matches the HMAC-SHA256
@@ -555,7 +754,6 @@ final class LocalServer: ObservableObject {
         guard let secret = slackSigningSecret, !secret.isEmpty,
               let timestamp = request.headers["x-slack-request-timestamp"],
               let body = request.body,
-              let bodyString = String(data: body, encoding: .utf8),
               let signature = request.headers["x-slack-signature"] else {
             return false
         }
@@ -563,16 +761,44 @@ final class LocalServer: ObservableObject {
         if let ts = TimeInterval(timestamp), abs(Date().timeIntervalSince1970 - ts) > 300 {
             return false
         }
-        let baseString = "v0:\(timestamp):\(bodyString)"
+        // BUG FIX (audit 15, HIGH): compute HMAC over the raw request bytes,
+        // not a String-round-tripped copy. The previous `String(data: body,
+        // encoding: .utf8)` silently returned nil on any non-UTF-8 byte,
+        // short-circuiting verification to `false` for legitimate payloads
+        // that happened to include such a byte — and when it did decode, a
+        // normaliser pass through Swift's String could alter the byte sequence
+        // versus what Slack signed. Fix #80 applied the same correction to
+        // the body parse path; this closes the verification-time drift.
+        // The base-string prefix `"v0:{timestamp}:"` is pure ASCII by spec,
+        // so `Data(...utf8)` round-trips it losslessly.
+        var signed = Data("v0:\(timestamp):".utf8)
+        signed.append(body)
         let key = SymmetricKey(data: Data(secret.utf8))
-        let computed = HMAC<SHA256>.authenticationCode(for: Data(baseString.utf8), using: key)
-        // Use CryptoKit's constant-time comparison via isValidAuthenticationCode.
-        // The manual loop we had before was NOT truly constant-time (early-return
-        // on length + compiler optimizations could leak timing information).
         guard signature.hasPrefix("v0=") else { return false }
         let sigHex = String(signature.dropFirst(3))
         guard let sigBytes = hexToData(sigHex) else { return false }
-        return HMAC<SHA256>.isValidAuthenticationCode(sigBytes, authenticating: Data(baseString.utf8), using: key)
+        return HMAC<SHA256>.isValidAuthenticationCode(sigBytes, authenticating: signed, using: key)
+    }
+
+    /// Verify a Meta/WhatsApp Cloud webhook signature.
+    /// Returns true iff the `X-Hub-Signature-256` header value is
+    /// `sha256=<hex>` where the HMAC-SHA256 of the raw body matches under
+    /// the configured app secret. Fails closed on missing secret so an
+    /// operator who hasn't configured the secret can't accept arbitrary
+    /// POSTs by mistake. CRITICAL fix (C3, 2026-05-18 core-services audit):
+    /// mirrors `verifySlackSignature` so server-layer verification is
+    /// symmetric across both providers — see `handleWebhook("whatsapp")`.
+    private func verifyWhatsAppSignature(request: HTTPRequest) -> Bool {
+        guard let secret = whatsAppAppSecret, !secret.isEmpty,
+              let body = request.body,
+              let signature = request.headers["x-hub-signature-256"] else {
+            return false
+        }
+        guard signature.hasPrefix("sha256=") else { return false }
+        let sigHex = String(signature.dropFirst(7))
+        guard let sigBytes = hexToData(sigHex) else { return false }
+        let key = SymmetricKey(data: Data(secret.utf8))
+        return HMAC<SHA256>.isValidAuthenticationCode(sigBytes, authenticating: body, using: key)
     }
 
     private func handleWebhookVerification(platform: String, request: HTTPRequest) async -> HTTPResponse {
@@ -583,8 +809,15 @@ final class LocalServer: ObservableObject {
             // before reflecting the challenge, per Meta's webhook spec.
             if let challenge = request.queryParams["hub.challenge"],
                let verifyToken = request.queryParams["hub.verify_token"] {
+                // Constant-time compare on the verify_token — matches the
+                // posture we hold for pairing tokens and the daemon-socket
+                // token. Even though an attacker without Meta's cooperation
+                // can't trigger a subscription callback, the token sits in
+                // the webhook-subscription flow as a shared secret and
+                // should not leak byte-by-byte through string-equality
+                // timing.
                 guard let storedToken = whatsAppVerifyToken, !storedToken.isEmpty,
-                      verifyToken == storedToken else {
+                      Self.constantTimeEquals(verifyToken, storedToken) else {
                     BiscuitsLog.gateway.warning("WhatsApp webhook verification rejected: invalid verify_token")
                     return .unauthorized()
                 }
@@ -606,6 +839,19 @@ final class LocalServer: ObservableObject {
                 let responseData = try? JSONSerialization.data(withJSONObject: responseDict)
                 return .json(responseData)
             }
+        case "wecom":
+            // SECURITY: WeCom URL verification is signed end-to-end —
+            // signature verification AND AES-CBC decrypt happen inside the
+            // adapter. The handshake reflects the DECRYPTED echostr (NOT
+            // the raw query parameter). Failing closed leaks no information
+            // about whether the corp_id, token, or AES key was wrong.
+            if let adapter = chatPlatformGateway?.adapters["wecom"] as? WeChatWorkAdapter,
+               let echo = adapter.handleWebhookVerification(query: request.queryParams) {
+                return HTTPResponse(status: 200, statusText: "OK",
+                                    headers: ["Content-Type": "text/plain"],
+                                    body: Data(echo.utf8))
+            }
+            return .unauthorized()
         default:
             break
         }
@@ -749,15 +995,21 @@ final class LocalServer: ObservableObject {
                 wsReceiveBuffers[connID] = buffer
                 return
             case .close(let consumed):
-                buffer.removeFirst(consumed)
+                // BUG FIX (C4-6, deep bug hunt): Data.removeFirst(N) shifts
+                // startIndex but does NOT renumber indices to 0.
+                // decodeWebSocketFrame accesses data[0], data[1], etc. using
+                // absolute indices — after removeFirst those sit outside the
+                // valid range [startIndex, endIndex) and trap. Fix: construct
+                // a new Data (indices start at 0) from the remainder.
+                buffer = Data(buffer.dropFirst(consumed))
                 wsConnections[connID]?.cancel()
                 cleanupWSConnection(connID)
                 return
             case .control(let consumed):
-                buffer.removeFirst(consumed)
+                buffer = Data(buffer.dropFirst(consumed))
                 continue
             case .message(let payload, let consumed):
-                buffer.removeFirst(consumed)
+                buffer = Data(buffer.dropFirst(consumed))
 
                 // Periodic token revalidation: check every N messages and
                 // enforce the 24-hour session timeout. This ensures revoked
@@ -807,7 +1059,28 @@ final class LocalServer: ObservableObject {
 
         let byte0 = data[0]
         let byte1 = data[1]
+        let fin = (byte0 & 0x80) != 0
         let isMasked = (byte1 & 0x80) != 0
+
+        // RFC 6455 §5.1: A server MUST close the connection on receipt of
+        // any frame that is not masked by the client. Accepting unmasked
+        // client frames would let a non-compliant (or malicious) peer bypass
+        // caching-intermediary protections that rely on the mask.
+        if !isMasked {
+            BiscuitsLog.assistant.warning("WebSocket frame rejected: client sent an unmasked frame")
+            return .close(consumed: data.count)
+        }
+
+        // Reject continuation/fragmented frames. The sync protocol messages
+        // always fit in a single frame well under the 1 MiB cap; rather
+        // than implementing a fragment assembler (and a second cumulative
+        // size limit), close on FIN=0 or on opcode 0x0 (continuation).
+        let opcodeEarly = byte0 & 0x0F
+        if !fin || opcodeEarly == 0x0 {
+            BiscuitsLog.assistant.warning("WebSocket frame rejected: fragmented frames are not supported")
+            return .close(consumed: data.count)
+        }
+
         var payloadLength = UInt64(byte1 & 0x7F)
         var offset = 2
 
@@ -862,6 +1135,24 @@ final class LocalServer: ObservableObject {
     private func handleWSMessage(_ data: Data, from connID: UUID) {
         guard let action = SyncEnvelope.parseIncoming(data) else { return }
 
+        // BUG FIX (C4-7, deep bug hunt): reject all non-pairing actions from
+        // unauthenticated WebSocket peers. Without this gate, any LAN peer
+        // that completes the WS handshake (no token required) can inject
+        // arbitrary text into the agent via .sendMessage, enumerate
+        // conversations via .requestConversationList, cancel in-flight
+        // processing via .cancelRequest, or switch conversations via
+        // .selectConversation — completely defeating the pairing/token model.
+        if wsAuthTokens[connID] == nil {
+            switch action {
+            case .pairingRequest:
+                break // allowed without auth
+            default:
+                // Silently drop — do not surface error details to an
+                // unauthenticated peer.
+                return
+            }
+        }
+
         switch action {
         case .sendMessage(let convID, let text):
             guard let chatVM else { return }
@@ -908,6 +1199,21 @@ final class LocalServer: ObservableObject {
 
             if pairing.validatePIN(pin) {
                 let device = pairing.pair(deviceName: deviceName)
+                // CRITICAL fix (C1 follow-on, 2026-05-18 core-services audit):
+                // register the freshly-issued token in `wsAuthTokens` so
+                // post-pair broadcasts reach this peer through the filter
+                // added to `broadcast(_:)`. Previously, the token was only
+                // registered when a peer reconnected with `?token=...` in
+                // the upgrade query — meaning a WS-pair-then-stay-connected
+                // client could pair successfully but never receive a
+                // broadcast until it reconnected. With the broadcast filter
+                // in place, the gap moved from "leaks to unauthenticated"
+                // to "doesn't deliver to authenticated"; this closes it.
+                wsAuthTokens[connID] = device.pairingToken
+                wsConnectedAt[connID] = Date()
+                if wsMessageCounts[connID] == nil {
+                    wsMessageCounts[connID] = 0
+                }
                 if let response = SyncEnvelope.pairingResponse(
                     success: true,
                     deviceName: Host.current().localizedName ?? "Mac",
@@ -949,14 +1255,44 @@ final class LocalServer: ObservableObject {
     // MARK: - WebSocket Broadcasting
 
     /// Broadcast a message to all connected WebSocket clients.
+    ///
+    /// SECURITY (CRITICAL fix, 2026-05-18 core-services audit): only fan out
+    /// to peers that have presented a valid pairing token. `wsConnections`
+    /// admits a socket as soon as the WebSocket handshake completes
+    /// (`upgradeToWebSocket`) — pairing-token presentation comes AFTER, and
+    /// pre-pairing peers must NEVER receive conversation lists, status
+    /// envelopes, or any other server-pushed payload. Without this filter
+    /// any LAN attacker who can reach the server's port could complete a
+    /// WS handshake, withhold the pairing token, and silently receive the
+    /// user's chat history whenever another paired peer triggered a
+    /// broadcast.
     func broadcast(_ data: Data) {
-        for (id, _) in wsConnections {
+        for (id, _) in wsConnections where wsAuthTokens[id] != nil {
             sendWSData(data, to: id)
         }
     }
 
     private func sendWSData(_ data: Data, to connID: UUID) {
         guard let connection = wsConnections[connID] else { return }
+        // HIGH fix (2026-05-18 core-services audit): cap outgoing payloads
+        // at the same `maxWebSocketFrameSize` as the inbound limit. Without
+        // a cap, a long-running user with a multi-MB conversation list
+        // payload broadcast to N paired peers produces a several-MB-per-
+        // broadcast bandwidth amplification — an attacker who paired once
+        // could replay the WS handshake during a heavy broadcast window and
+        // DoS the server. Truncating here keeps the worst case symmetric.
+        if UInt64(data.count) > Self.maxWebSocketFrameSize {
+            BiscuitsLog.assistant.warning(
+                "WebSocket outgoing payload truncated: \(data.count) bytes exceeds \(Self.maxWebSocketFrameSize) byte limit"
+            )
+            // Best-effort: send a small notification frame telling the peer
+            // the payload was too large to deliver. The peer can request a
+            // paginated detail fetch over HTTP if it needs the full content.
+            let notice = "{\"type\":\"payloadTooLarge\",\"bytes\":\(data.count),\"limit\":\(Self.maxWebSocketFrameSize)}"
+            let frame = encodeWebSocketFrame(Data(notice.utf8))
+            connection.send(content: frame, completion: .contentProcessed { _ in })
+            return
+        }
         let frame = encodeWebSocketFrame(data)
         connection.send(content: frame, completion: .contentProcessed { _ in })
     }
@@ -1007,6 +1343,14 @@ final class LocalServer: ObservableObject {
         let data = Data(string.utf8)
         let digest = Insecure.SHA1.hash(data: data)
         return Data(digest).base64EncodedString()
+    }
+
+    /// Length-safe, constant-time byte compare. Delegates to the shared
+    /// `CryptoUtilities.constantTimeEquals` — see that file for rationale.
+    /// Kept as a thin wrapper so existing `Self.constantTimeEquals` call
+    /// sites don't have to change.
+    nonisolated static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        CryptoUtilities.constantTimeEquals(a, b)
     }
 
     /// Get the local WiFi IP address.

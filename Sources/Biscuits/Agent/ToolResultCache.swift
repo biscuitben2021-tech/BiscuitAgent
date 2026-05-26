@@ -77,7 +77,21 @@ actor ToolResultCache {
 
     /// Returns a cached payload if one exists for `(toolName, args)` and is
     /// still fresh under its policy. Updates LRU order and hit/miss counters.
+    ///
+    /// BUG FIX (defense-in-depth): refuse to serve credentials-gated tool
+    /// results from the cache regardless of how an entry might have ended
+    /// up here. A cache hit bypasses the router's per-call provenance gate,
+    /// so a `credentials_*` payload cached during a `.userChat` turn would
+    /// otherwise be served verbatim into a subsequent `.toolResult`-driven
+    /// turn — exactly the cross-trust-boundary leak the gate exists to
+    /// prevent. Mirrors the bar in `put(...)`.
     func get(toolName: String, arguments: [String: ToolValue]) -> ToolResultPayload? {
+        // Defense-in-depth: refuse to serve cached results for any
+        // credentials-gated tool. Uses the canonical Redactor predicate
+        // so cache and router cannot drift out of sync.
+        if Redactor.isCredentialsGatedTool(toolName) {
+            return nil
+        }
         let key = Self.cacheKey(toolName: toolName, arguments: arguments)
         guard let entry = entries[key] else {
             misses += 1
@@ -124,6 +138,15 @@ actor ToolResultCache {
     /// Store a successful tool result under the given policy. Errors are
     /// silently dropped — caching a transient failure would prevent the
     /// self-healing executor from retrying with fresh state next time.
+    ///
+    /// BUG FIX (defense-in-depth): unconditionally refuse to cache results
+    /// from credentials-gated tools, regardless of the policy a caller
+    /// supplied. The router never sets a non-`.none` policy for
+    /// `credentials_*` / `history_read`, but a future provider misconfig
+    /// or a malicious plugin returning `.perTurn` for one of these names
+    /// would otherwise leak the decrypted vault payload across turns and
+    /// (worse) into provenance-changed turns, where the credentials gate
+    /// at `execute(_:)` would NOT be re-consulted on a cache hit.
     func put(
         toolName: String,
         arguments: [String: ToolValue],
@@ -132,6 +155,12 @@ actor ToolResultCache {
     ) {
         guard policy != .none else { return }
         guard !payload.isError else { return }
+        // Hard bar at the cache layer for credentials-gated tool names.
+        // Uses the canonical Redactor predicate so cache and router
+        // cannot drift out of sync.
+        if Redactor.isCredentialsGatedTool(toolName) {
+            return
+        }
 
         let key = Self.cacheKey(toolName: toolName, arguments: arguments)
         let entry = Entry(

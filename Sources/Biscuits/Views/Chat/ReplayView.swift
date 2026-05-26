@@ -63,7 +63,17 @@ struct ReplayView: View {
         .frame(minWidth: 920, idealWidth: 1080, minHeight: 600, idealHeight: 760)
         .onAppear {
             editedPrompt = snapshot.userMessage
-            step = Double(timeline.count - 1)
+            // BUG FIX: clamp to >=0 so an empty/single-entry timeline doesn't pass
+            // -1 to the slider (zero-length range), and re-init when snapshot changes.
+            step = Double(max(timeline.count - 1, 0))
+        }
+        .onChange(of: snapshot.turnID) { _ in
+            // BUG FIX: stale-state bug. If the view is reused for a different
+            // snapshot (e.g. /replay <id> swap without remount), reset the
+            // edited prompt and scrubber position so the user doesn't see
+            // the previous snapshot's prompt in the edit panel.
+            editedPrompt = snapshot.userMessage
+            step = Double(max(timeline.count - 1, 0))
         }
         .alert("Export failed", isPresented: .init(
             get: { exportError != nil },
@@ -88,7 +98,7 @@ struct ReplayView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "clock.arrow.circlepath")
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Replay turn \(snapshot.turnID.uuidString.prefix(8))")
                     .font(.headline)
@@ -137,11 +147,15 @@ struct ReplayView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            Slider(
-                value: $step,
-                in: 0...Double(max(timeline.count - 1, 0)),
-                step: 1
-            )
+            // BUG FIX: SwiftUI Sliders can crash with a zero-length range
+            // (in: 0...0). Hide the slider when there's only one step.
+            if timeline.count > 1 {
+                Slider(
+                    value: $step,
+                    in: 0...Double(timeline.count - 1),
+                    step: 1
+                )
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -197,9 +211,20 @@ struct ReplayView: View {
                     }
                 }
                 Divider()
+                // BUG FIX (the project guardrails UI anti-pattern #5): soul.md and
+                // memories.md are user/agent-authored markdown files that can
+                // grow to many KB over time. Even inside a COLLAPSED
+                // DisclosureGroup, SwiftUI measures the child's intrinsic size
+                // via TextKit on first expand. Cap each at 32 KB; the
+                // disclosure label still shows the full char count so the
+                // user knows the file is larger than the rendered preview.
+                let mdCap = 32_768
                 if let soul = snapshot.context.soulContent, !soul.isEmpty {
+                    let renderedSoul: String = soul.count <= mdCap
+                        ? soul
+                        : String(soul.prefix(mdCap)) + "\n\n[Truncated — \(soul.count) chars total. Open <workspace>/soul.md for full content.]"
                     DisclosureGroup("soul.md (\(soul.count) chars)") {
-                        Text(soul)
+                        Text(renderedSoul)
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -207,8 +232,11 @@ struct ReplayView: View {
                     .font(.caption.bold())
                 }
                 if let mems = snapshot.context.memoriesContent, !mems.isEmpty {
+                    let renderedMems: String = mems.count <= mdCap
+                        ? mems
+                        : String(mems.prefix(mdCap)) + "\n\n[Truncated — \(mems.count) chars total. Open <workspace>/memories.md for full content.]"
                     DisclosureGroup("memories.md (\(mems.count) chars)") {
-                        Text(mems)
+                        Text(renderedMems)
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -326,12 +354,21 @@ struct ReplayView: View {
     }
 
     private var currentStepIndex: Int {
+        // BUG FIX: when `timeline.isEmpty`, `min(i, timeline.count - 1)`
+        // yields `min(i, -1) = -1`, then `max(0, -1) = 0` — but every
+        // downstream read of `timeline[0]` would still trap on the
+        // empty array. The upstream `timeline` getter intentionally
+        // returns a one-entry `("(empty)", 0)` fallback so the array is
+        // never empty in practice; this guard is a belt-and-braces in
+        // case a future refactor drops that fallback.
+        guard !timeline.isEmpty else { return 0 }
         let i = Int(step.rounded())
         return max(0, min(i, timeline.count - 1))
     }
 
     private var currentTimelineLabel: String {
-        timeline[currentStepIndex].label
+        guard !timeline.isEmpty else { return "" }
+        return timeline[currentStepIndex].label
     }
 
     private var messagesUpToStep: [AssistantMessage] {
@@ -343,17 +380,26 @@ struct ReplayView: View {
     // MARK: - Export
 
     private func exportBundle() {
-        Task {
+        // BUG FIX: NSSavePanel.runModal() MUST run on the main thread, but
+        // `data.write(to:options:.atomic)` on tens-of-MB replay bundles
+        // can block the main thread for hundreds of milliseconds — long
+        // enough to drop the runloop and flash the chat pane blank.
+        // Resolve the panel on the main actor, then hop to a detached
+        // task for the actual disk write so the runloop keeps ticking.
+        Task { @MainActor in
             do {
                 let data = try await ReplayStore.shared.exportBundle(turnID: snapshot.turnID)
                 let panel = NSSavePanel()
                 panel.allowedContentTypes = [.json]
                 panel.nameFieldStringValue = "replay-\(snapshot.turnID.uuidString.prefix(8)).json"
                 panel.canCreateDirectories = true
-                if panel.runModal() == .OK, let url = panel.url {
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                // Hop off main for the atomic write — the bundle can be
+                // tens of MB on conversations with many tool calls.
+                try await Task.detached(priority: .userInitiated) {
                     try data.write(to: url, options: .atomic)
-                    exportSuccessURL = url
-                }
+                }.value
+                exportSuccessURL = url
             } catch {
                 exportError = error.localizedDescription
             }

@@ -1,5 +1,8 @@
 import Foundation
 import BiscuitsEvals
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Eval Case Source
 //
@@ -76,11 +79,33 @@ enum EvalCaseSource {
         let filename = "\(formatter.string(from: report.startedAt))_\(safeModel).json"
         let url = resultsDirectory().appendingPathComponent(filename)
         do {
+            // BUG FIX (plaintext credentials in eval reports): the previous
+            // implementation relied only on 0600 file permissions, which
+            // protect against same-host users but NOT against cloud
+            // backup tools that sync ~/Library/Application Support. Other
+            // persistent sinks in this codebase (ReplayStore,
+            // MemoryIngestionPipeline, SkillReflector) all redact
+            // credential-pattern content before serializing. Mirror that
+            // here on the eval-report copy so the redacted version is
+            // what hits disk.
+            let scrubbed = redactReport(report)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(report)
+            let data = try encoder.encode(scrubbed)
+            // TOCTOU: EvalSuiteReport includes full execution traces —
+            // user prompts verbatim, every tool call's arguments and
+            // output, assistant responses. These traces routinely contain
+            // credentials, tokens, and PII the eval cases exercise. Narrow
+            // umask so the atomic-write temp file is born 0600 instead of
+            // 0644. Same TOCTOU class as fixes #91 / #103 / #104 / #114.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o600)],
+                ofItemAtPath: url.path
+            )
             return url
         } catch {
             BiscuitsLog.assistant.error("EvalCaseSource: failed to write report — \(error.localizedDescription)")
@@ -117,5 +142,73 @@ enum EvalCaseSource {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
         return d
+    }
+
+    /// Scrub credentials-shaped patterns from an EvalSuiteReport before
+    /// serializing. Mirrors the redaction posture used by ReplayStore,
+    /// MemoryIngestionPipeline, and SkillReflector: a regex pass that
+    /// replaces credential-shaped runs with a placeholder. Tool sequences
+    /// are just method names so they stay as-is; only the
+    /// `finalAssistantText` field can carry credential echoes.
+    private static func redactReport(_ report: EvalSuiteReport) -> EvalSuiteReport {
+        let scrubbedResults = report.results.map { r -> EvalResult in
+            var capture = r.capture
+            capture.finalAssistantText = Redactor.scrub(capture.finalAssistantText)
+            // Scrub capture.error — provider HTTP errors can echo credentials
+            // (e.g. "401 Unauthorized: invalid key sk-ant-...").
+            capture.error = capture.error.map { Redactor.scrub($0) }
+            var error = r.failures
+            error = error.map { Redactor.scrub($0) }
+            return EvalResult(
+                caseName: r.caseName,
+                category: r.category,
+                passed: r.passed,
+                rubricScore: r.rubricScore,
+                failures: error,
+                rubricVerdict: r.rubricVerdict.map { Redactor.scrub($0) },
+                capture: capture
+            )
+        }
+        return EvalSuiteReport(
+            startedAt: report.startedAt,
+            finishedAt: report.finishedAt,
+            modelName: report.modelName,
+            providerName: report.providerName,
+            results: scrubbedResults
+        )
+    }
+
+    /// Replace credential-pattern substrings (sk-…, ghp_…, Authorization
+    /// headers, etc.) with `[REDACTED — credentials-shaped]`. Conservative
+    /// pattern set — false positives on normal text are acceptable for an
+    /// eval log file.
+    private static func scrubCredentialPatterns(_ s: String) -> String {
+        if s.isEmpty { return s }
+        var out = s
+        let patterns: [(String, NSRegularExpression.Options)] = [
+            // Bearer tokens / Authorization headers
+            (#"(?i)authorization\s*:\s*\S+"#, []),
+            (#"(?i)bearer\s+[A-Za-z0-9_\-\.~+/=]+"#, []),
+            // OpenAI / Anthropic / GitHub / Stripe / generic high-entropy tokens
+            (#"\bsk-[A-Za-z0-9_\-]{20,}"#, []),
+            (#"\bsk-ant-[A-Za-z0-9_\-]{20,}"#, []),
+            (#"\bghp_[A-Za-z0-9]{30,}"#, []),
+            (#"\bgho_[A-Za-z0-9]{30,}"#, []),
+            (#"\bghs_[A-Za-z0-9]{30,}"#, []),
+            (#"\bpat_[A-Za-z0-9]{20,}"#, []),
+            (#"\bAKIA[0-9A-Z]{16}\b"#, []),
+            (#"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"#, []), // JWT
+            // password=… style query-string credentials
+            (#"(?i)(password|api[_-]?key|secret|token)\s*[=:]\s*\S+"#, [])
+        ]
+        for (pat, opts) in patterns {
+            guard let r = try? NSRegularExpression(pattern: pat, options: opts) else { continue }
+            let range = NSRange(out.startIndex..., in: out)
+            out = r.stringByReplacingMatches(
+                in: out, range: range,
+                withTemplate: "[REDACTED — credentials-shaped]"
+            )
+        }
+        return out
     }
 }

@@ -82,6 +82,43 @@ final class CalibratorMetrics: ObservableObject {
 // before they reach the user. Mirrors `SelfCritiqueService` for the request
 // plumbing — fail-open by design (any auth/network/parse failure returns a
 // `.necessary` verdict so the user is never silently denied a question).
+//
+// MARK: - Concurrency
+//
+// `UncertaintyCalibrator` is `@MainActor`-isolated, so every method call is
+// serialized by the main actor — concurrent multi-session calls can't tear
+// state mid-update. What they CAN do is interleave: session A's
+// `recordUserAnswered()` increments `metrics.turnsUserAnswered` and bumps
+// `settings.clarificationAnswersTotal`; session B sees the bumped settings
+// and writes its own bump on top. That's safe (no torn writes), but the
+// `CalibratorMetrics` totals are SHARED across every session — there's no
+// per-session attribution.
+//
+// FIXME: multi-session re-entrancy. Mutable state shared across sessions:
+//   - `metrics.turnsScored` / `.turnsThatAsked` / `.turnsUserAnswered` /
+//     `.turnsDismissed` / `.turnsSuppressed` (incremented by `score(…)`,
+//     `recordUserAnswered()`, `recordUserDismissed()`).
+//   - `settingsStore.settings.clarificationAnswersTotal` (incremented by
+//     `recordUserAnswered()`).
+// Why these race under concurrent multi-session use: every per-session
+// `AssistantService` holds a `weak var uncertaintyCalibrator` pointing at
+// the SAME singleton owned by `ChatViewModel`. If two sessions both surface
+// a clarifying question at the same time, the user can answer either one
+// first — the `recordUserAnswered()` call records the answer against the
+// singleton's totals, not against the originating session. The streaming-
+// pill metrics roll up across all sessions; the LessonsStore dismissal
+// short-circuit is fine because it's keyed by question similarity, not by
+// session. The wiring is OK for "the metrics measure the AGENT's ask rate
+// at the app level, not per session" — which is the current product
+// intent — but anyone wanting per-session metrics will need to either
+// (a) clone the calibrator per session (replicates the LessonsStore short-
+// circuit costs across sessions), or (b) key `CalibratorMetrics` by
+// `MultiSessionContext.currentSessionID` task-local. The latter mirrors
+// `PersonaManager`'s recommended fix.
+// How to apply: this FIXME guides anyone introducing per-session
+// clarification UI / per-session ask-rate dashboards. Until that lands,
+// the calibrator-as-shared-singleton is intentional — see the
+// `wireStandardAssistantService` comment in `AppCoordinator.swift`.
 
 @MainActor
 final class UncertaintyCalibrator {
@@ -158,10 +195,21 @@ final class UncertaintyCalibrator {
                userGoal: String,
                recentContext: String?,
                conversationID: UUID? = nil) async -> CalibratorResult {
+        // BUG FIX: Bound caller-supplied strings before they enter the
+        // similarity check or the LLM prompt. An assistant message that
+        // somehow surfaced an enormous "question" (or a tool output that
+        // ballooned `recentContext`) would otherwise push the prompt past
+        // the model's context window and either error out or burn tokens.
+        // Caps mirror what `extractClarifyingQuestion` realistically yields
+        // and what the user goal can hold.
+        let boundedQuestion = String(question.prefix(2_000))
+        let boundedGoal = String(userGoal.prefix(2_000))
+        let boundedContext = recentContext.map { String($0.prefix(8_000)) }
+
         // Step 1 — cheap dismissal short-circuit. If the user has dismissed a
         // very similar question recently, downgrade straight to .unnecessary
         // without paying for an LLM call.
-        let hasSimilarDismissal = await lessonsStore.hasDismissedSimilar(question)
+        let hasSimilarDismissal = await lessonsStore.hasDismissedSimilar(boundedQuestion)
         if hasSimilarDismissal {
             let assumption = "Proceeding using the same assumption you've made before for similar questions."
             return CalibratorResult(
@@ -194,9 +242,9 @@ final class UncertaintyCalibrator {
 
         let dismissals = await lessonsStore.recentDismissals(limit: 10)
         let prompt = buildPrompt(
-            question: question,
-            userGoal: userGoal,
-            recentContext: recentContext,
+            question: boundedQuestion,
+            userGoal: boundedGoal,
+            recentContext: boundedContext,
             dismissals: dismissals
         )
 
@@ -352,7 +400,7 @@ final class UncertaintyCalibrator {
     private func resolveCredential(_ settings: BiscuitsSettings) throws -> String {
         let key = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty { return key }
-        if let keychainKey = KeychainHelper.shared.loadAPIKey(for: settings.modelProvider.rawValue),
+        if let keychainKey = CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue),
            !keychainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return keychainKey
         }
@@ -390,7 +438,9 @@ final class UncertaintyCalibrator {
         } else if settings.modelProvider.usesGoogleAPI {
             let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let model = settings.resolvedModelName
-            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(credential)") else {
+            // Put the API key in the `x-goog-api-key` header instead of the
+            // URL query string so it can't leak via logging. (Fix for v2-H1.)
+            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
                 throw CalibratorError.notConfigured
             }
             let body: [String: Any] = [
@@ -401,6 +451,7 @@ final class UncertaintyCalibrator {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.timeoutInterval = timeout
             return req

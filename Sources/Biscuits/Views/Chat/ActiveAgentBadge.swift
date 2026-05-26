@@ -15,14 +15,14 @@ struct ActiveAgentBadge: View {
                 Text(agent.emoji)
                     .font(.caption)
                 Text(agent.name)
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(.primary)
+                    .font(DesignSystem.sans(12, weight: .medium))
+                    .foregroundColor(DesignSystem.ink)
                 Text(agent.division.capitalized)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .font(DesignSystem.mono(10))
+                    .foregroundColor(DesignSystem.muted)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.1))
+                    .background(DesignSystem.ivory)
                     .cornerRadius(4)
                 if handoffCount > 0 {
                     HStack(spacing: 2) {
@@ -35,11 +35,11 @@ struct ActiveAgentBadge: View {
                 }
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 8))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(DesignSystem.muted)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(.ultraThinMaterial)
+            .background(DesignSystem.raised)
             .cornerRadius(16)
             .overlay(
                 RoundedRectangle(cornerRadius: 16)
@@ -64,7 +64,7 @@ struct ActiveAgentBadge: View {
         case "teal": return .teal
         default:
             if agent.color.hasPrefix("#") { return Color(hex: agent.color) }
-            return Color(hex: "#C89B3C")
+            return DesignSystem.accent
         }
     }
 }

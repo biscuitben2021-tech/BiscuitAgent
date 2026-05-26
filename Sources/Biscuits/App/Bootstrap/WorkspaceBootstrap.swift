@@ -15,6 +15,7 @@ struct WorkspaceBootstrap {
         let workspaceOrganizer: WorkspaceOrganizer
         let filesApp: VMFilesApp
         let browserApp: VMBrowserApp
+        let browserUseApp: VMBrowserUseApp
         let notesApp: VMNotesApp
         let codeApp: VMIDEApp
         let terminalApp: VMTerminalApp
@@ -33,6 +34,12 @@ struct WorkspaceBootstrap {
         let clipboardSync: ClipboardSyncManager
         let adapterRegistry: VMAppAdapterRegistry
         let codebaseIndexer: CodebaseIndexer?
+        /// LSP subsystem — actor that manages the host-side language server
+        /// processes and exposes the agent-facing MCP tools.
+        let languageServer: IDELanguageServer
+        /// LSP tool provider — registered with `chat.toolRouter` so the
+        /// agent can call `lsp_*` tools.
+        let lspApp: VMLSPApp
     }
 
     // See `MemoryBootstrap` for the rationale on the sync (not `async`)
@@ -48,16 +55,37 @@ struct WorkspaceBootstrap {
         chat: ChatViewModel
     ) -> Bundle {
         // Linux VM + bridge — the foundation of the workspace.
-        let sharedDir = BiscuitsStorage.directory(named: "v2/LinuxTransfer")
-        let linuxVM = LinuxVM(sharedDirectory: sharedDir)
-        let bootMgr = LinuxBootManager()
-        let bridge = LinuxBridge(linuxVM: linuxVM, sharedDirectory: sharedDir, bootManager: bootMgr)
-        // Shadow mode (Feature 15): the bridge consults vmState.shadowMode and
-        // short-circuits every write/exec call when dry-run mode is on. The
-        // tool router is the primary interception point — this weak link is
-        // defense in depth for any code path that touches the bridge directly.
+        //
+        // Phase 1 of the Linux VM re-introduction (LINUX_VM_GAPS.md, locked
+        // 2026-05-13/14): `LinuxVM` is the real Alpine VM host (see
+        // `LinuxVM/LinuxVMHost.swift`). Its zero-arg init avoids the legacy
+        // 3-arg `LinuxBridge(linuxVM:sharedDirectory:bootManager:)` compat
+        // initializer — that signature ignored all three arguments and only
+        // existed as a shim. The bridge itself is constructed via the
+        // zero-arg `AgentOSBridge()` init.
+        let linuxVM = LinuxVM()
+        let bridge = AgentOSBridge()
+        // (Plan Mode rebrand — vmState is wired in for the plan-card
+        // visualization layer; the bridge no longer short-circuits on
+        // any dry-run flag, since execution is unconditionally real.)
         bridge.vmState = vmState
         vmState.linuxBridge = bridge
+
+        // Hand the VM to VMState so the BUG-4 shutdown-on-quit path
+        // (NotificationCenter willTerminateNotification → shutdownLinuxVM)
+        // can reach it from `AppCoordinator`.
+        vmState.linuxVM = linuxVM
+        // Phase 3 (LINUX_VM_GAPS.md, 2026-05-18): hand the VM to the bridge
+        // so file + shell ops can route through the serial console when
+        // `vmMode` is flipped on.
+        bridge.linuxVM = linuxVM
+
+        // Phase 1: kick off Alpine boot in a detached task. Returns
+        // immediately — `bootInBackground` only spawns a Task — so the
+        // synchronous bootstrap that runs during `AppCoordinator.init()` is
+        // never blocked. Boot progress flips `vmState.linuxVMBootState` so
+        // `ChatView` can render the "Warming up agent environment…" pill.
+        linuxVM.bootInBackground(state: vmState)
 
         // WorkspaceOrganizer — every tool that writes a file routes through
         // this so output lands in `/root/Workspace/<Kind>/`. Created before
@@ -73,6 +101,7 @@ struct WorkspaceBootstrap {
         filesApp.workspaceOrganizer = organizer
         filesApp.settingsStore = settingsStore
         let browserApp = VMBrowserApp(vmState: vmState)
+        let browserUseApp = VMBrowserUseApp(vmState: vmState)
         let notesApp = VMNotesApp(vmState: vmState, bridge: bridge)
         let codeApp = VMIDEApp(vmState: vmState, bridge: bridge)
         // Symbol-level codebase index — backs the new code_* tools and feeds
@@ -86,7 +115,7 @@ struct WorkspaceBootstrap {
         )
         codeApp.codebaseIndexer = codebaseIndexer
         let terminalApp = VMTerminalApp(vmState: vmState, bridge: bridge)
-        let linuxApp = VMLinuxApp(vmState: vmState, linuxVM: linuxVM, bootManager: bootMgr)
+        let linuxApp = VMLinuxApp(vmState: vmState, linuxVM: linuxVM)
         linuxApp.terminalApp = terminalApp
 
         // Edit history — snapshot capture for replay/revert. The history app
@@ -104,6 +133,7 @@ struct WorkspaceBootstrap {
             filesApp.snapshotCapture = capture
             codeApp.snapshotCapture = capture
             notesApp.snapshotCapture = capture
+            terminalApp.snapshotCapture = capture
             historyApp = VMHistoryApp(vmState: vmState, snapshotStore: snapStore, bridge: bridge)
         } else {
             snapshotStore = nil
@@ -128,6 +158,7 @@ struct WorkspaceBootstrap {
         // Register VM apps with the chat tool router.
         chat.toolRouter.register(filesApp)
         chat.toolRouter.register(browserApp)
+        chat.toolRouter.register(browserUseApp)
         chat.toolRouter.register(notesApp)
         chat.toolRouter.register(codeApp)
         chat.toolRouter.register(terminalApp)
@@ -140,6 +171,7 @@ struct WorkspaceBootstrap {
         let adapterRegistry = VMAppAdapterRegistry()
         adapterRegistry.adapt(filesApp)
         adapterRegistry.adapt(browserApp)
+        adapterRegistry.adapt(browserUseApp)
         adapterRegistry.adapt(notesApp)
         adapterRegistry.adapt(codeApp)
         adapterRegistry.adapt(terminalApp)
@@ -169,6 +201,17 @@ struct WorkspaceBootstrap {
                 if await MainActor.run(body: { bridge.isReady }) { break }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
+            // BUG FIX (no-op bootstrap on not-ready bridge): the previous
+            // loop exited after 30s regardless of ready state, then ran
+            // `organizer.bootstrap()` against a not-ready bridge — `mkdir`
+            // commands silently failed and the workspace tree was never
+            // created. Surface the failure as a warning so the diagnostics
+            // panel can show it instead of leaving the user with a missing
+            // Workspace folder.
+            guard await MainActor.run(body: { bridge.isReady }) else {
+                BiscuitsLog.storage.warning("WorkspaceBootstrap: bridge not ready after 30s; skipping organizer bootstrap. Workspace folder tree will not be created until the bridge initialises and the user reopens the app.")
+                return
+            }
             await organizer.bootstrap()
             _ = await organizer.sweepLoose()
         }
@@ -193,6 +236,7 @@ struct WorkspaceBootstrap {
         let folderManager = WorkspaceFolderManager(bridge: bridge, settingsStore: settingsStore)
         branchTracker.attach(folderManager: folderManager)
         bridge.branchTracker = branchTracker
+        codeApp.git.branchTracker = branchTracker
 
         // Mount persisted workspace folders on startup.
         Task { [weak folderManager, weak bridge] in
@@ -202,6 +246,12 @@ struct WorkspaceBootstrap {
                 if await MainActor.run(body: { bridge.isReady }) { break }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
+            // Same guard as the organizer loop above — refreshing against
+            // a not-ready bridge produces silent mount failures.
+            guard await MainActor.run(body: { bridge.isReady }) else {
+                BiscuitsLog.storage.warning("WorkspaceBootstrap: bridge not ready after 30s; skipping folderManager.refreshAll. Persisted workspace folders will not be mounted until next launch.")
+                return
+            }
             await folderManager.refreshAll()
         }
 
@@ -210,10 +260,40 @@ struct WorkspaceBootstrap {
         clipboard.isEnabled = settingsStore.settings.clipboardSyncEnabled
         clipboard.start(vmState: vmState)
 
+        // LSP (Language Server Protocol) subsystem. The language server
+        // actor is nil-workspace at bootstrap; once the user has picked a
+        // root, `VMLSPApp.observe(settingsStore:)` watches
+        // `settings.workspaceRootPath` and plumbs the handle through.
+        // Registered with the chat router as an `AgentToolProvider` so it
+        // bypasses the `enabledAppIDs` gate — LSP intelligence is
+        // infrastructure, not an optional app. Respect the `enableLSP`
+        // setting at construction so users opting out pay zero cost.
+        let lspEnabled = settingsStore.settings.enableLSP
+        let languageServer = IDELanguageServer(workspace: nil, enabled: lspEnabled)
+        let lspApp = VMLSPApp(lsp: languageServer, workspace: nil)
+        lspApp.observe(settingsStore: settingsStore)
+        chat.toolRouter.register(lspApp)
+        // Hand the LSP client to the IDE app so file-open/save/close tool
+        // calls can forward through to the language server — this is what
+        // lights up diagnostics inside the editor.
+        codeApp.languageServer = languageServer
+        // If the user already has a workspace path persisted (re-launch after
+        // first-run setup), seed the LSP with it so the tools work without
+        // waiting for the first settings mutation.
+        let persistedRoot = settingsStore.settings.workspaceRootPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !persistedRoot.isEmpty,
+           let persistedHandle = try? WorkspaceHandle.load(from: persistedRoot) {
+            lspApp.workspace = persistedHandle
+            let seedServer = languageServer
+            Task { await seedServer.setWorkspace(persistedHandle) }
+        }
+
         return Bundle(
             workspaceOrganizer: organizer,
             filesApp: filesApp,
             browserApp: browserApp,
+            browserUseApp: browserUseApp,
             notesApp: notesApp,
             codeApp: codeApp,
             terminalApp: terminalApp,
@@ -231,7 +311,9 @@ struct WorkspaceBootstrap {
             workspaceFolderManager: folderManager,
             clipboardSync: clipboard,
             adapterRegistry: adapterRegistry,
-            codebaseIndexer: codebaseIndexer
+            codebaseIndexer: codebaseIndexer,
+            languageServer: languageServer,
+            lspApp: lspApp
         )
     }
 

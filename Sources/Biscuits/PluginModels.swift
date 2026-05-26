@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// In v2, "plugins" and "VM apps" are the same thing.
 /// Installing a plugin = installing an app in the virtual computer.
@@ -85,7 +88,12 @@ final class VMAppStore: ObservableObject {
 
     private func saveStates() {
         guard let data = try? BiscuitsStorage.makeEncoder().encode(installStates) else { return }
-        try? data.write(to: stateURL, options: .atomic)
+        do {
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
+            try? data.write(to: stateURL, options: .atomic)
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: stateURL.path)
     }
 }
 

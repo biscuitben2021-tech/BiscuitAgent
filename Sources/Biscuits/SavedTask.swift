@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 enum TaskAction: String, Codable, CaseIterable, Identifiable {
     case openApp, openURL, typeText, pressShortcut, wait, readPage, askAssistant, copyToClipboard
@@ -42,7 +45,21 @@ actor SavedTaskStore {
     init(base: URL = BiscuitsStorage.directory(named: "v2/SavedTasks")) {
         self.dir = base; try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
-    func save(_ t: SavedTask) throws { try BiscuitsStorage.makeEncoder().encode(t).write(to: dir.appendingPathComponent("\(t.id.uuidString).json"), options: .atomic) }
+    func save(_ t: SavedTask) throws {
+        // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112/#113/#114):
+        // SavedTask persists the user-authored task name, free-form description,
+        // and every TaskStep's `parameters` dict — which holds `typeText` values
+        // (raw keystrokes including pasted passwords/tokens), URLs, shortcut
+        // strings. Without a umask wrap the temp file is born 0644 and any
+        // local process scanning Application Support during the atomic rename
+        // can read the user's typed secrets.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
+        let data = try BiscuitsStorage.makeEncoder().encode(t)
+        let url = dir.appendingPathComponent("\(t.id.uuidString).json")
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
     func loadAll() -> [SavedTask] {
         (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles))?
             .filter { $0.pathExtension == "json" }.compactMap { try? Data(contentsOf: $0) }

@@ -26,6 +26,12 @@ final class WorkspaceFolderManager: ObservableObject {
     private weak var bridge: LinuxBridge?
     private weak var settingsStore: BiscuitsSettingsStore?
 
+    /// POSIX shell-quote for defense-in-depth against filenames/mount paths
+    /// containing `'`. Same class as BranchTracker.shellQuote.
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     init(bridge: LinuxBridge, settingsStore: BiscuitsSettingsStore) {
         self.bridge = bridge
         self.settingsStore = settingsStore
@@ -88,8 +94,20 @@ final class WorkspaceFolderManager: ObservableObject {
         folders.remove(at: idx)
         saveBookmarks()
 
-        // Clean up VM mount point
-        _ = try? await bridge?.exec("rm -rf '\(folder.mountPoint)'", timeout: 10)
+        // BUG FIX (HIGH): validate mountPoint before issuing rm -rf. A corrupt
+        // or attacker-modified settings.json could contain mountPoint:"/" or
+        // mountPoint:"/etc" — running rm -rf against that inside the VM would
+        // destroy critical state. Only allow single non-traversing segments
+        // under /mnt/workspace/.
+        let mp = folder.mountPoint
+        let isUnderWorkspace = mp.hasPrefix(BranchTracker.workspacePrefix)
+            && !mp.contains("..")
+            && mp.split(separator: "/").count >= 3 // e.g. /mnt/workspace/Name
+        guard isUnderWorkspace else {
+            BiscuitsLog.storage.error("WorkspaceFolderManager: refusing rm -rf on suspicious mountPoint '\(mp)'")
+            return
+        }
+        _ = await bridge?.exec("rm -rf \(Self.shellQuote(mp))", timeout: 10)
         BiscuitsLog.storage.info("WorkspaceFolderManager: removed \(folder.displayName)")
     }
 
@@ -100,6 +118,11 @@ final class WorkspaceFolderManager: ObservableObject {
                 BiscuitsLog.storage.warning("WorkspaceFolderManager: stale bookmark for \(folder.displayName)")
                 continue
             }
+            // `resolveBookmark` calls `startAccessingSecurityScopedResource()`
+            // and documents that the caller must call `stopAccessing…` when
+            // done. Without this defer, every app launch would leak one
+            // security-scoped resource handle per persisted folder.
+            defer { hostURL.stopAccessingSecurityScopedResource() }
             await syncFolderToVM(folder, hostURL: hostURL)
         }
     }
@@ -108,6 +131,15 @@ final class WorkspaceFolderManager: ObservableObject {
 
     /// Resolve a bookmark to a host Mac URL. Starts accessing the security-scoped
     /// resource. Caller must stop access when done via `url.stopAccessingSecurityScopedResource()`.
+    ///
+    /// BUG FIX (2026-05-18 audit, LOW-A): honour the `stale` out parameter
+    /// from `URL(resolvingBookmarkData:...)`. When the user has moved or
+    /// renamed the bookmarked folder, the bookmark stays usable but
+    /// signals it needs refresh. Without this, every session re-resolves
+    /// from the same outdated blob — if the user later moves the folder
+    /// again, the old bookmark blob may eventually become unresolvable.
+    /// Regenerate the bookmark from the resolved URL and persist it so
+    /// the next launch starts from the fresh blob.
     func resolveBookmark(_ bookmark: WorkspaceFolderBookmark) -> URL? {
         var stale = false
         guard let url = try? URL(
@@ -121,6 +153,28 @@ final class WorkspaceFolderManager: ObservableObject {
         guard url.startAccessingSecurityScopedResource() else {
             return nil
         }
+        if stale {
+            // Best-effort refresh — failures here don't abort resolution
+            // because the URL is already usable in this session. The
+            // refreshed blob lands on next persistence cycle.
+            if let refreshed = try? url.bookmarkData(
+                options: [.withSecurityScope],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                if let idx = folders.firstIndex(where: { $0.id == bookmark.id }) {
+                    folders[idx].bookmarkData = refreshed
+                    saveBookmarks()
+                    BiscuitsLog.storage.info(
+                        "WorkspaceFolderManager: refreshed stale bookmark for \(bookmark.displayName, privacy: .public)"
+                    )
+                }
+            } else {
+                BiscuitsLog.storage.warning(
+                    "WorkspaceFolderManager: bookmark for \(bookmark.displayName, privacy: .public) is stale but refresh failed"
+                )
+            }
+        }
         return url
     }
 
@@ -132,20 +186,49 @@ final class WorkspaceFolderManager: ObservableObject {
         guard let bridge else { return }
 
         // Create mount point directory
-        _ = try? await bridge.exec("mkdir -p '\(bookmark.mountPoint)'", timeout: 5)
+        _ = await bridge.exec("mkdir -p \(Self.shellQuote(bookmark.mountPoint))", timeout: 5)
 
-        // Walk the host directory and upload each file
+        // Walk the host directory and upload each file. `FileManager.DirectoryEnumerator`
+        // is a sync NSEnumerator and `for case let … in enumerator` calls
+        // `makeIterator()`, which is unavailable from async contexts in Swift 6.
+        // Materialize the snapshot via `allObjects` in one synchronous pass
+        // and iterate the resulting array in the async loop.
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: hostURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else { return }
+        // BUG FIX (HIGH): stream the enumerator lazily and reject symlinks.
+        // The old `allObjects` call followed symlinks by default, which could
+        // (a) cause an infinite loop on symlink cycles, (b) pull in files from
+        // outside the user-chosen folder (e.g. a symlink to ~/.ssh/), and
+        // (c) OOM on large repos. Now: iterate lazily, skip symlinks, and
+        // validate containment of each entry's resolved path.
+        let resolvedHostRoot = hostURL.resolvingSymlinksInPath()
+        var fileURLs: [URL] = []
+        while let obj = enumerator.nextObject() {
+            guard let url = obj as? URL else { continue }
+            // Skip symlinks entirely — don't follow them.
+            let rv = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if rv?.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            // Containment check: reject entries that escape the host root
+            // (shouldn't happen without symlinks, but defense-in-depth).
+            let resolved = url.resolvingSymlinksInPath()
+            guard resolved.path.hasPrefix(resolvedHostRoot.path) else {
+                continue
+            }
+            fileURLs.append(url)
+            if fileURLs.count >= 10_000 { break } // hard cap against pathological dirs
+        }
 
         var uploadCount = 0
         let maxInitialSync = 500 // Cap initial sync to prevent overwhelming large repos
 
-        for case let fileURL as URL in enumerator {
+        for fileURL in fileURLs {
             guard uploadCount < maxInitialSync else {
                 BiscuitsLog.storage.warning("WorkspaceFolderManager: initial sync capped at \(maxInitialSync) files for \(bookmark.displayName)")
                 break
@@ -155,12 +238,27 @@ final class WorkspaceFolderManager: ObservableObject {
             let isDir = resourceValues?.isDirectory ?? false
             let fileSize = resourceValues?.fileSize ?? 0
 
-            // Get relative path from the host folder root
-            let relativePath = fileURL.path.replacingOccurrences(of: hostURL.path, with: "")
+            // Get relative path from the host folder root.
+            // BUG FIX: previously used `replacingOccurrences(of: hostURL.path, with: "")`
+            // which replaces ALL matches, not just the prefix. If a file's path
+            // contained the host folder path twice (e.g. a project nested inside
+            // itself, or a symlink that loops), the relative path would have
+            // its inner copies stripped too, producing a malformed VM path
+            // that then writes outside the intended mount point. Switch to a
+            // strict prefix strip.
+            let hostPath = hostURL.path
+            let relativePath: String
+            if fileURL.path.hasPrefix(hostPath) {
+                relativePath = String(fileURL.path.dropFirst(hostPath.count))
+            } else {
+                // Shouldn't happen — the enumerator was rooted at hostURL — but
+                // skip this entry rather than uploading it to the wrong path.
+                continue
+            }
             let vmPath = bookmark.mountPoint + relativePath
 
             if isDir {
-                _ = try? await bridge.exec("mkdir -p '\(vmPath)'", timeout: 5)
+                _ = await bridge.exec("mkdir -p \(Self.shellQuote(vmPath))", timeout: 5)
             } else {
                 // Skip large files (>5MB) during initial sync
                 guard fileSize < 5_242_880 else {

@@ -5,12 +5,22 @@ struct AgentStatusView: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            // BUG FIX: `.repeatForever` does not cleanly stop when the value
+            // it binds to changes — the animation can be left "in flight" with
+            // residual opacity wobble after the status leaves `.thinking`.
+            // Apply the repeating animation ONLY while thinking; once the
+            // status changes the modifier evaluates to `nil` and the opacity
+            // snaps to its non-thinking value (1.0) without a lingering loop.
             Circle()
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
                 .opacity(agentState.status == .thinking ? 0.6 : 1)
-                .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true),
-                           value: agentState.status == .thinking)
+                .animation(
+                    agentState.status == .thinking
+                        ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true)
+                        : .default,
+                    value: agentState.status == .thinking
+                )
 
             Text(statusLabel)
                 .font(.caption)

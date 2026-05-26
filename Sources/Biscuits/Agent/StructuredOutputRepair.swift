@@ -229,12 +229,21 @@ final class StructuredOutputRepair {
             guard !base.isEmpty, let url = URL(string: "\(base)/v1/messages") else {
                 throw AssistantServiceError.apiError("No API endpoint configured.")
             }
+            // Anthropic requires the first message to use the "user" role.
+            // Combine the invalid response and error prompt into a single
+            // user message to satisfy the API constraint.
+            let combinedUserMessage = """
+            Your previous response was:
+            \(invalidResponse)
+
+            Errors:
+            \(errorPrompt)
+            """
             let body: [String: Any] = [
                 "model": settings.resolvedModelName,
                 "system": systemPrompt,
                 "messages": [
-                    ["role": "assistant", "content": invalidResponse],
-                    ["role": "user", "content": errorPrompt]
+                    ["role": "user", "content": combinedUserMessage]
                 ],
                 "max_tokens": maxTokens
             ]
@@ -249,7 +258,11 @@ final class StructuredOutputRepair {
         } else if settings.modelProvider.usesGoogleAPI {
             let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let model = settings.resolvedModelName
-            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(credential)") else {
+            // Put the API key in the `x-goog-api-key` header instead of the
+            // URL query string so it can't leak via NSURLRequest logging,
+            // Crash Report URLs, proxy access logs, or URLSession
+            // instrumentation. (Fix for v2-H1.)
+            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
                 throw AssistantServiceError.apiError("No API endpoint configured.")
             }
             let body: [String: Any] = [
@@ -266,6 +279,7 @@ final class StructuredOutputRepair {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.timeoutInterval = timeout
             return req
@@ -305,7 +319,7 @@ final class StructuredOutputRepair {
     private func resolveCredential(_ settings: BiscuitsSettings) async throws -> String {
         let key = settings.apiKey.trimmedBiscuitsValue
         if !key.isEmpty { return key }
-        if let keychainKey = KeychainHelper.shared.loadAPIKey(for: settings.modelProvider.rawValue),
+        if let keychainKey = CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue),
            !keychainKey.trimmedBiscuitsValue.isEmpty {
             return keychainKey
         }
@@ -406,11 +420,24 @@ final class StructuredOutputRepair {
     private func typeMatches(_ value: Any, expected: String) -> Bool {
         switch expected {
         case "string": return value is String
-        case "number", "integer":
-            if value is Int || value is Double { return true }
+        case "number":
+            // Check NSNumber first to exclude Bool (__NSCFBoolean has objCType "c").
             if let n = value as? NSNumber {
                 let t = String(cString: n.objCType)
                 return t != "c" // not Bool
+            }
+            return false
+        case "integer":
+            // JSON Schema integer: whole numbers only, no Bools, no floats.
+            if let n = value as? NSNumber {
+                let t = String(cString: n.objCType)
+                if t == "c" { return false } // Bool
+                if t == "d" || t == "f" {
+                    // Accept Double only if it represents a whole number
+                    let d = n.doubleValue
+                    return d == d.rounded(.towardZero) && d.isFinite
+                }
+                return true // signed/unsigned integer types
             }
             return false
         case "boolean":

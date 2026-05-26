@@ -12,7 +12,14 @@ struct VoiceControlHUDView: View {
     @State private var pulse: CGFloat = 1.0
     @State private var now: Date = Date()
 
-    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    // BUG FIX (MEDIUM): the previous implementation mounted a permanent
+    // 1 Hz Timer.publish at the type level. That ticked continuously even
+    // when the user wasn't recording (the `if isRecording` guard inside
+    // `.onReceive` only suppressed the `now =` write, not the subscription
+    // firing). The HUD is one of three concurrent timers on the desktop
+    // (alongside AgentActivityPanel + AmbientGoldenWallpaperView), so the
+    // idle-state cost adds up. Use `.task(id: isRecording)` below to
+    // create the ticker only when actually recording.
 
     private var speechState: SpeechState { chatVM.speechState }
 
@@ -57,8 +64,17 @@ struct VoiceControlHUDView: View {
                 pulse = recording ? 1.02 : 1.0
             }
         }
-        .onReceive(timer) { date in
-            if isRecording { now = date }
+        // BUG FIX (MEDIUM): only run the per-second time ticker while the
+        // user is actively recording. `.task(id:)` automatically tears the
+        // sleep loop down when `isRecording` flips back to false or the
+        // HUD is dismissed.
+        .task(id: isRecording) {
+            guard isRecording else { return }
+            while !Task.isCancelled && isRecording {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { break }
+                now = Date()
+            }
         }
         .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -122,16 +138,16 @@ struct VoiceControlHUDView: View {
 
         Text(display)
             .font(.system(size: 10, weight: .bold, design: .rounded))
-            .foregroundColor(Color(hex: "#C89B3C"))
+            .foregroundColor(DesignSystem.accent)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(Color(hex: "#C89B3C").opacity(0.15))
+                    .fill(DesignSystem.accent.opacity(0.15))
             )
             .overlay(
                 Capsule()
-                    .stroke(Color(hex: "#C89B3C").opacity(0.3), lineWidth: 1)
+                    .stroke(DesignSystem.accent.opacity(0.3), lineWidth: 1)
             )
     }
 
@@ -152,9 +168,9 @@ struct VoiceControlHUDView: View {
             return Color.red.opacity(0.5)
         }
         if speechState == .transcribing {
-            return Color(hex: "#C89B3C").opacity(0.5)
+            return DesignSystem.accent.opacity(0.5)
         }
-        return Color(hex: "#C89B3C").opacity(0.2)
+        return DesignSystem.accent.opacity(0.2)
     }
 
     // MARK: - State Helpers
@@ -174,10 +190,10 @@ struct VoiceControlHUDView: View {
     private var micBackgroundColor: Color {
         switch speechState {
         case .recording:   return .red
-        case .transcribing: return Color(hex: "#C89B3C")
+        case .transcribing: return DesignSystem.accent
         case .loading:     return .secondary.opacity(0.6)
         case .error:       return .red.opacity(0.7)
-        default:           return Color(hex: "#C89B3C").opacity(0.8)
+        default:           return DesignSystem.accent.opacity(0.8)
         }
     }
 

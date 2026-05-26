@@ -18,8 +18,20 @@ struct GatewaySettingsView: View {
     @State private var whatsappPhoneID: String = ""
     @State private var whatsappAppSecret: String = ""
 
+    // WeChat Work / 企业微信 — five secrets; see WeChatWorkAdapter.swift for setup.
+    @State private var wecomCorpID: String = ""
+    @State private var wecomCorpSecret: String = ""
+    @State private var wecomAgentID: String = ""
+    @State private var wecomToken: String = ""
+    @State private var wecomAESKey: String = ""
+
     @State private var testResult: String?
     @State private var isTesting = false
+    // BUG FIX (MEDIUM): retain the in-flight test task so we can cancel
+    // it when the user kicks off a different platform's test or dismisses
+    // the sheet. Otherwise multiple Tasks race onto MainActor and the
+    // last one to finish overwrites `testResult` for an unrelated platform.
+    @State private var currentTestTask: Task<Void, Never>?
 
     private let accentGold = Color(hex: "#C89B3C")
 
@@ -80,6 +92,16 @@ struct GatewaySettingsView: View {
 
                         // WhatsApp (Meta Cloud API — token + phone ID + app secret)
                         whatsappSection()
+
+                        // WeChat Work / 企业微信 (CorpID + Secret + AgentID +
+                        // webhook Token + EncodingAESKey)
+                        wecomSection()
+
+                        // Outbound destination allowlists (Tier 2 §2.3).
+                        // Fail-closed: empty list = no outbound sends for
+                        // that platform. The agent's `*_send` tools refuse
+                        // to target anything not listed here.
+                        outboundAllowlistSection()
                     }
 
                     // Test result banner
@@ -103,6 +125,12 @@ struct GatewaySettingsView: View {
         .frame(minWidth: 440, minHeight: 400)
         .onAppear {
             loadTokens()
+        }
+        // BUG FIX (MEDIUM): cancel any in-flight test when the sheet closes
+        // so the Task doesn't write into a dismissed view.
+        .onDisappear {
+            currentTestTask?.cancel()
+            currentTestTask = nil
         }
     }
 
@@ -311,6 +339,105 @@ struct GatewaySettingsView: View {
     }
 
     @ViewBuilder
+    private func wecomSection() -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "bubble.left.circle.fill")
+                    .foregroundColor(accentGold)
+                    .frame(width: 20)
+                Text("WeChat Work (企业微信)")
+                    .font(.headline)
+                Spacer()
+                statusBadge(for: "wecom")
+            }
+
+            Text("Create a self-built app on the WeCom admin console (work.weixin.qq.com), enable API Receive Messages, and configure a webhook pointing to your tunnel URL. You need the CorpID, Custom App Secret, AgentID, signing Token, and 43-char EncodingAESKey.")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Corp ID")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                TextField("ww...", text: $wecomCorpID)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+
+                Text("Corp Secret (Custom App)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                SecureField("Corp Secret", text: $wecomCorpSecret)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+
+                Text("Agent ID")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                TextField("1000002", text: $wecomAgentID)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+
+                Text("Webhook Token")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                SecureField("Token", text: $wecomToken)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+
+                Text("EncodingAESKey (43 chars)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                SecureField("EncodingAESKey", text: $wecomAESKey)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            HStack(spacing: 8) {
+                Button(action: {
+                    saveToken(keychainKey: "gateway_wecom_corp_id",     value: wecomCorpID)
+                    saveToken(keychainKey: "gateway_wecom_corp_secret", value: wecomCorpSecret)
+                    saveToken(keychainKey: "gateway_wecom_agent_id",    value: wecomAgentID)
+                    saveToken(keychainKey: "gateway_wecom_token",       value: wecomToken)
+                    saveToken(keychainKey: "gateway_wecom_aes_key",     value: wecomAESKey)
+                    togglePlatform("wecom")
+                }) {
+                    let isEnabled = settingsStore.settings.platformGateway.enabledPlatforms.contains("wecom")
+                    Text(isEnabled ? "Disconnect" : "Connect")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.bordered)
+                .disabled(
+                    (wecomCorpID.trimmedBiscuitsValue.isEmpty
+                     || wecomCorpSecret.trimmedBiscuitsValue.isEmpty
+                     || wecomAgentID.trimmedBiscuitsValue.isEmpty
+                     || wecomToken.trimmedBiscuitsValue.isEmpty
+                     || wecomAESKey.trimmedBiscuitsValue.isEmpty)
+                    && !settingsStore.settings.platformGateway.enabledPlatforms.contains("wecom")
+                )
+
+                Button(action: { testPlatform("wecom") }) {
+                    if isTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "stethoscope")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(
+                    wecomCorpID.trimmedBiscuitsValue.isEmpty
+                    || wecomCorpSecret.trimmedBiscuitsValue.isEmpty
+                    || wecomAgentID.trimmedBiscuitsValue.isEmpty
+                    || isTesting
+                )
+                .help("Test connection")
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    @ViewBuilder
     private func comingSoonSection(name: String, icon: String, description: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
@@ -383,49 +510,154 @@ struct GatewaySettingsView: View {
     }
 
     private func testPlatform(_ platformID: String) {
+        // BUG FIX (MEDIUM): cancel any prior test before starting a new one.
+        // Previously, spamming the Test button across platforms left several
+        // tasks racing — the last to resume wrote `testResult` for the
+        // wrong platform. Include the platform in the result string so the
+        // user always sees which adapter the message is about.
+        currentTestTask?.cancel()
         isTesting = true
         testResult = nil
 
-        Task {
+        currentTestTask = Task {
+            let label = platformDisplayName(platformID)
+            let message: String
             do {
                 if let adapter = gateway.adapters[platformID] {
                     let success = try await adapter.testConnection()
-                    await MainActor.run {
-                        testResult = success ? "Success! Bot is reachable." : "Connection failed."
-                        isTesting = false
-                    }
+                    if Task.isCancelled { return }
+                    message = success
+                        ? "Success! \(label) bot is reachable."
+                        : "\(label) connection failed."
                 } else {
-                    await MainActor.run {
-                        testResult = "Adapter not started. Connect first."
-                        isTesting = false
-                    }
+                    message = "\(label) adapter not started. Connect first."
                 }
             } catch {
-                await MainActor.run {
-                    testResult = "Error: \(error.localizedDescription)"
-                    isTesting = false
-                }
+                if Task.isCancelled { return }
+                message = "\(label) error: \(error.localizedDescription)"
             }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                testResult = message
+                isTesting = false
+            }
+        }
+    }
+
+    /// Map a platform identifier to a user-facing label. Falls back to a
+    /// capitalised version of the raw id if we don't recognise it so the
+    /// label is never empty.
+    private func platformDisplayName(_ platformID: String) -> String {
+        switch platformID.lowercased() {
+        case "telegram": return "Telegram"
+        case "slack":    return "Slack"
+        case "discord":  return "Discord"
+        case "whatsapp": return "WhatsApp"
+        case "wecom":    return "WeCom"
+        default:         return platformID.capitalized
         }
     }
 
     // MARK: - Keychain
 
     private func loadTokens() {
-        telegramToken = KeychainHelper.shared.loadAPIKey(for: "gateway_telegram_token") ?? ""
-        discordToken = KeychainHelper.shared.loadAPIKey(for: "gateway_discord_token") ?? ""
-        slackBotToken = KeychainHelper.shared.loadAPIKey(for: "gateway_slack_bot_token") ?? ""
-        slackAppToken = KeychainHelper.shared.loadAPIKey(for: "gateway_slack_app_token") ?? ""
-        whatsappToken = KeychainHelper.shared.loadAPIKey(for: "gateway_whatsapp_token") ?? ""
-        whatsappPhoneID = KeychainHelper.shared.loadAPIKey(for: "gateway_whatsapp_phone_id") ?? ""
-        whatsappAppSecret = KeychainHelper.shared.loadAPIKey(for: "gateway_whatsapp_app_secret") ?? ""
+        telegramToken = CredentialStore.shared.loadAPIKey(for: "gateway_telegram_token") ?? ""
+        discordToken = CredentialStore.shared.loadAPIKey(for: "gateway_discord_token") ?? ""
+        slackBotToken = CredentialStore.shared.loadAPIKey(for: "gateway_slack_bot_token") ?? ""
+        slackAppToken = CredentialStore.shared.loadAPIKey(for: "gateway_slack_app_token") ?? ""
+        whatsappToken = CredentialStore.shared.loadAPIKey(for: "gateway_whatsapp_token") ?? ""
+        whatsappPhoneID = CredentialStore.shared.loadAPIKey(for: "gateway_whatsapp_phone_id") ?? ""
+        whatsappAppSecret = CredentialStore.shared.loadAPIKey(for: "gateway_whatsapp_app_secret") ?? ""
+        wecomCorpID     = CredentialStore.shared.loadAPIKey(for: "gateway_wecom_corp_id")     ?? ""
+        wecomCorpSecret = CredentialStore.shared.loadAPIKey(for: "gateway_wecom_corp_secret") ?? ""
+        wecomAgentID    = CredentialStore.shared.loadAPIKey(for: "gateway_wecom_agent_id")    ?? ""
+        wecomToken      = CredentialStore.shared.loadAPIKey(for: "gateway_wecom_token")       ?? ""
+        wecomAESKey     = CredentialStore.shared.loadAPIKey(for: "gateway_wecom_aes_key")     ?? ""
     }
 
     private func saveToken(keychainKey: String, value: String) {
         if value.trimmedBiscuitsValue.isEmpty {
-            KeychainHelper.shared.deleteAPIKey(for: keychainKey)
+            CredentialStore.shared.deleteAPIKey(for: keychainKey)
         } else {
-            KeychainHelper.shared.saveAPIKey(value.trimmedBiscuitsValue, for: keychainKey)
+            CredentialStore.shared.saveAPIKey(value.trimmedBiscuitsValue, for: keychainKey)
         }
+    }
+
+    // MARK: - Outbound allowlist (Tier 2 §2.3)
+
+    @ViewBuilder
+    private func outboundAllowlistSection() -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "paperplane.circle.fill")
+                    .foregroundColor(accentGold)
+                    .frame(width: 20)
+                Text("Allowed Outbound Destinations")
+                    .font(.headline)
+                Spacer()
+            }
+            Text("The agent's *_send tools can only target destinations listed here. Empty = no outbound sends. Enter one destination ID per line.")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            outboundPlatformField(platform: "telegram",
+                                  label: "Telegram chat IDs",
+                                  placeholder: "e.g. 123456789 or -100987654321")
+            outboundPlatformField(platform: "slack",
+                                  label: "Slack channel IDs",
+                                  placeholder: "e.g. C0ABC1DEF or D012XYZ")
+            outboundPlatformField(platform: "discord",
+                                  label: "Discord channel IDs (snowflakes)",
+                                  placeholder: "e.g. 1234567890123456789")
+            outboundPlatformField(platform: "whatsapp",
+                                  label: "WhatsApp phone numbers (E.164)",
+                                  placeholder: "e.g. +15551234567")
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    @ViewBuilder
+    private func outboundPlatformField(platform: String,
+                                        label: String,
+                                        placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.secondary)
+            TextEditor(text: bindingForOutbound(platform: platform))
+                .font(.system(size: 12, design: .monospaced))
+                .frame(minHeight: 60, maxHeight: 120)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                )
+            Text(placeholder)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary.opacity(0.7))
+        }
+    }
+
+    private func bindingForOutbound(platform: String) -> Binding<String> {
+        Binding<String>(
+            get: {
+                (settingsStore.settings.platformGateway.allowedOutboundChannels[platform] ?? [])
+                    .joined(separator: "\n")
+            },
+            set: { newValue in
+                let ids = newValue
+                    .split(whereSeparator: \.isNewline)
+                    .map { String($0).trimmedBiscuitsValue }
+                    .filter { !$0.isEmpty }
+                // BUG FIX: skip save() on no-op updates (TextEditor fires the
+                // setter on every keystroke; without this we encrypt + write
+                // the entire settings blob per character).
+                let current = settingsStore.settings.platformGateway.allowedOutboundChannels[platform] ?? []
+                guard current != ids else { return }
+                settingsStore.settings.platformGateway.allowedOutboundChannels[platform] = ids
+                settingsStore.save()
+            }
+        )
     }
 }

@@ -17,6 +17,18 @@ import Foundation
 // file is removed on clean shutdown.
 
 enum BiscuitsDaemon {
+    // BUG FIX (C4-8, deep bug hunt): pre-computed C-string buffer for the
+    // PID file path. `handleTerminationSignal` runs inside a POSIX signal
+    // handler where malloc, Foundation locks, and UserDefaults are all
+    // forbidden (async-signal-unsafe). The previous code evaluated
+    // `DaemonProtocolConstants.pidPath` inside the handler, which
+    // transitively called UserDefaults, FileManager, URL allocation, and
+    // createDirectory — any of which can deadlock when the signal interrupts
+    // a thread mid-allocation or mid-lock. By pre-computing the path once
+    // during runForever() (before signal handler installation), the handler
+    // can call `unlink` on a static C buffer with zero allocation.
+    private static var pidPathBuffer: [CChar] = []
+
     /// Main entry point. Never returns under normal operation — call `exit(_:)`
     /// or send SIGTERM to stop. Returns to the caller only on a startup error
     /// so `main.swift` can print a useful diagnostic and exit non-zero.
@@ -24,6 +36,11 @@ enum BiscuitsDaemon {
         // Set the daemon-mode environment marker so any subsystem that asks
         // can short-circuit GUI-only initialization paths.
         setenv("BISCUITS_DAEMON_MODE", "1", 1)
+
+        // Pre-compute the PID file path as a C string BEFORE installing
+        // signal handlers, so the handler can use it without any Foundation
+        // calls. This MUST happen before installSignalHandlers().
+        pidPathBuffer = Array(DaemonProtocolConstants.pidPath.utf8CString)
 
         installSignalHandlers()
         writePIDFile()
@@ -42,13 +59,15 @@ enum BiscuitsDaemon {
 
         // Build the host on the main actor. We use a semaphore so this
         // synchronous entry point can wait for the @MainActor work without
-        // taking over the main thread before the runloop starts.
-        let hostBox = MainActorBox<DaemonTaskHost>()
-        let serverBox = MainActorBox<DaemonServer>()
-        let monitorBox = MainActorBox<SleepWakeMonitor>()
-
+        // taking over the main thread before the runloop starts. The
+        // built objects are retained inside `DaemonRuntime` (a @MainActor
+        // singleton) so they live for the full process lifetime without
+        // requiring an `@unchecked Sendable` handoff vehicle. The error
+        // back-channel is a lock-guarded box (`Sendable` by construction)
+        // so it can be set from the @MainActor task and read from the
+        // surrounding sync scope after `setupSemaphore.wait()` returns.
         let setupSemaphore = DispatchSemaphore(value: 0)
-        var setupError: Error?
+        let setupErrorBox = SetupErrorBox()
 
         Task { @MainActor in
             do {
@@ -56,7 +75,7 @@ enum BiscuitsDaemon {
                 governor.install()
 
                 let host = DaemonTaskHost(resourceGovernor: governor)
-                hostBox.value = host
+                DaemonRuntime.host = host
 
                 // When the resource governor crosses its CPU cap, pause every
                 // running task to give the rest of the system breathing room.
@@ -68,7 +87,7 @@ enum BiscuitsDaemon {
 
                 let server = DaemonServer(host: host, token: token)
                 try server.start()
-                serverBox.value = server
+                DaemonRuntime.server = server
 
                 let monitor = SleepWakeMonitor()
                 monitor.onWillSleep = { [weak host] in
@@ -78,15 +97,15 @@ enum BiscuitsDaemon {
                     host?.resumeAll()
                 }
                 monitor.start()
-                monitorBox.value = monitor
+                DaemonRuntime.monitor = monitor
             } catch {
-                setupError = error
+                setupErrorBox.set(error)
             }
             setupSemaphore.signal()
         }
         setupSemaphore.wait()
 
-        if let error = setupError {
+        if let error = setupErrorBox.value {
             fatalStart("BiscuitsDaemon setup failed: \(error)")
         }
 
@@ -139,9 +158,20 @@ enum BiscuitsDaemon {
 
         // SIGTERM/SIGINT → graceful shutdown. We use sigaction with a tiny
         // C function pointer because Swift closures aren't @convention(c).
+        //
+        // sa_mask: block BOTH SIGTERM and SIGINT during handler execution
+        // so a second signal cannot recurse into the handler mid-cleanup.
+        // Without this, a SIGTERM arriving while a SIGINT handler is still
+        // running between `unlink(2)` and `_exit(2)` would re-enter the
+        // handler, double-unlink the (already-deleted) PID file (harmless
+        // on its own), then `_exit(newsig)` with the second signal as the
+        // exit code — bad signal-recursion hygiene historically responsible
+        // for "fork+exec corrupted state" bugs in long-running daemons.
         var action = sigaction()
         action.__sigaction_u.__sa_handler = BiscuitsDaemonSignalHandler
         sigemptyset(&action.sa_mask)
+        sigaddset(&action.sa_mask, SIGTERM)
+        sigaddset(&action.sa_mask, SIGINT)
         action.sa_flags = 0
         sigaction(SIGTERM, &action, nil)
         sigaction(SIGINT, &action, nil)
@@ -149,9 +179,28 @@ enum BiscuitsDaemon {
 
     /// Called from the C signal handler. Removes the PID file and exits.
     fileprivate static func handleTerminationSignal(_ sig: Int32) {
-        // Best-effort cleanup. We can't take locks here (signal context),
-        // so we just unlink the PID and let the OS reclaim the rest.
-        removePIDFile()
+        // BUG FIX (C4-8, deep bug hunt): use the pre-computed C-string buffer
+        // instead of evaluating `DaemonProtocolConstants.pidPath` here. The
+        // prior code's `unlink(DaemonProtocolConstants.pidPath)` was NOT
+        // async-signal-safe because `pidPath` is a computed property that
+        // calls UserDefaults, FileManager, URL.appendingPathComponent, and
+        // createDirectory — all of which allocate and take locks. The
+        // pre-computed `pidPathBuffer` is a plain `[CChar]` array whose
+        // storage was allocated once during `runForever()` before signal
+        // handlers were installed.
+        pidPathBuffer.withUnsafeBufferPointer { buf in
+            if let baseAddress = buf.baseAddress {
+                unlink(baseAddress)
+            }
+        }
+        // Exit code convention: graceful termination via SIGTERM/SIGINT
+        // should return 0 (success) rather than the raw signal number.
+        // launchd interprets non-zero exits as crashes and can trigger
+        // recovery escalation. Mapping SIGTERM=15 → exit code 15 was
+        // observed to mis-cue launchd's crash recovery logic.
+        if sig == SIGTERM || sig == SIGINT {
+            _exit(0)
+        }
         _exit(sig)
     }
 
@@ -176,9 +225,44 @@ private func BiscuitsDaemonSignalHandler(_ sig: Int32) {
 
 // MARK: - Helpers
 
-/// Tiny mutable box used to ferry @MainActor-built objects out of the setup
-/// task into the surrounding sync scope. Without it the synchronous main
-/// thread couldn't keep references alive past the await boundary.
-private final class MainActorBox<T: AnyObject>: @unchecked Sendable {
-    var value: T?
+/// Holds strong references to the daemon's main-actor-built singletons
+/// (host, server, monitor) so they survive past the setup `Task`'s body
+/// for the full process lifetime. The `@MainActor` isolation IS the
+/// synchronization — every read and write goes through the main actor,
+/// so no `@unchecked Sendable` handoff vehicle is needed. None of the
+/// fields are read from outside the @MainActor task; they only need to
+/// retain the references against the runloop.
+@MainActor
+private enum DaemonRuntime {
+    static var host: DaemonTaskHost?
+    static var server: DaemonServer?
+    static var monitor: SleepWakeMonitor?
+}
+
+/// Lock-guarded back-channel for setup errors. The setup task runs on the
+/// main actor and writes via `set(_:)`; `runForever()` reads via `value`
+/// from the surrounding sync scope after the semaphore has signalled. An
+/// explicit `NSLock` provides the cross-thread synchronization that the
+/// compiler can't see through the dispatch semaphore.
+//
+// MARK: - Concurrency
+// `@unchecked Sendable` because the type holds mutable state
+// (`_value: Error?`) and Swift's automatic `Sendable` check rejects any
+// class with non-`let` stored properties. Every read and write enters the
+// `lock`, and the dispatch semaphore in `runForever()` establishes
+// happens-before from the @MainActor writer to the sync reader, so the
+// observed value is always consistent.
+private final class SetupErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Error?
+
+    var value: Error? {
+        lock.lock(); defer { lock.unlock() }
+        return _value
+    }
+
+    func set(_ error: Error) {
+        lock.lock(); defer { lock.unlock() }
+        _value = error
+    }
 }

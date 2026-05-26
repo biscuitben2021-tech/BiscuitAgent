@@ -261,6 +261,20 @@ final class SpreadsheetTool: VMAppToolProvider {
                                      content: "Missing 'filename' argument.",
                                      isError: true)
         }
+        // BUG FIX: validate filename is a single path component — no '/' or
+        // '..' allowed. AgentOSFilesystem would already reject traversal at
+        // the bridge layer, but failing fast here gives a cleaner error and
+        // keeps the implied invariant ("filename is a Documents/-relative
+        // bare filename") locally enforced.
+        guard filename.count <= 255,
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              filename != "..",
+              !filename.hasPrefix("..") else {
+            return ToolResultPayload(toolCallID: call.id,
+                                     content: "Invalid 'filename' — must be a single path component without slashes.",
+                                     isError: true)
+        }
         if !filename.lowercased().hasSuffix(".xlsx") { filename += ".xlsx" }
 
         let metaPath = "/root/Workspace/Documents/\(filename).meta.json"
@@ -308,8 +322,16 @@ final class SpreadsheetTool: VMAppToolProvider {
                         switch row[c] {
                         case .string(let s): return s
                         case .number(let n):
-                            return n.truncatingRemainder(dividingBy: 1) == 0
-                                ? String(Int(n)) : String(n)
+                            // BUG FIX: Int(n) traps on out-of-range Double (e.g. 1e20,
+                            // Infinity). Mirror XLSXWriter's safe pattern.
+                            if !n.isFinite {
+                                return String(n)
+                            } else if n.truncatingRemainder(dividingBy: 1) == 0,
+                                      let i = Int(exactly: n) {
+                                return String(i)
+                            } else {
+                                return String(n)
+                            }
                         case .bool(let b): return b ? "TRUE" : "FALSE"
                         case .null: return ""
                         }
@@ -429,9 +451,22 @@ final class SpreadsheetTool: VMAppToolProvider {
                 guard let type = cd["type"] as? String else {
                     throw XLSXError.invalidData("Chart missing 'type'.")
                 }
+                // BUG FIX: validate column indices are non-negative and within
+                // the header count. Negative values would trap inside
+                // `XLSXWriter.colLetter` (pre-clamp fix) and out-of-range
+                // indices produce broken chart references that Excel rejects.
                 let catCol = cd["categories_column"] as? Int ?? 0
                 guard let dataCols = cd["data_columns"] as? [Int], !dataCols.isEmpty else {
                     throw XLSXError.invalidData("Chart missing 'data_columns' array.")
+                }
+                let colCount = headers.count
+                guard catCol >= 0, catCol < colCount else {
+                    throw XLSXError.invalidData("Chart 'categories_column' (\(catCol)) is out of range (0..<\(colCount)).")
+                }
+                for c in dataCols {
+                    guard c >= 0, c < colCount else {
+                        throw XLSXError.invalidData("Chart 'data_columns' entry (\(c)) is out of range (0..<\(colCount)).")
+                    }
                 }
                 chart = ChartSpec(
                     type: type.lowercased(),

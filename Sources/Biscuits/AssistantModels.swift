@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Message
 
@@ -14,11 +17,88 @@ struct AssistantMessage: Identifiable, Codable, Equatable {
     let toolResult: ToolResultPayload?
     let timestamp: Date
     var metadata: MessageMetadata?
+    /// Chain-of-thought content emitted by thinking-mode models (DeepSeek
+    /// `deepseek-reasoner`, Anthropic extended thinking, OpenAI o-series,
+    /// OpenRouter routes that pass it through). We capture it from streaming
+    /// + non-streaming responses for display in the UI's reasoning popover.
+    ///
+    /// NOTE: Per DeepSeek's API docs, the `reasoning_content` field is
+    /// returned for inspection but MUST NOT be echoed back in subsequent
+    /// assistant turns — doing so triggers HTTP 400 "context length" /
+    /// "invalid message" errors. `ModelRequestBuilder.buildOpenAIMessages`
+    /// intentionally drops it on round-trip (`_ = msg.reasoningContent`).
+    var reasoningContent: String?
+    /// Source of this message's content. Drives the credentials-gate
+    /// policy in `AssistantToolRouter.dispatch(_:)` — any turn whose
+    /// triggering user message has a provenance other than `.userChat`
+    /// is forbidden from calling `credentials_*` tools. Persisted so
+    /// turns replayed from disk keep their original classification.
+    /// Defaults to `.userChat` for role=`.user` messages and
+    /// `.toolResult` for role=`.tool` messages; legacy persisted
+    /// messages without this field decode via the custom decoder below.
+    var provenance: InputProvenance?
 
     init(id: UUID = UUID(), role: MessageRole, text: String, toolCalls: [ToolCall]? = nil,
-         toolResult: ToolResultPayload? = nil, timestamp: Date = Date(), metadata: MessageMetadata? = nil) {
+         toolResult: ToolResultPayload? = nil, timestamp: Date = Date(), metadata: MessageMetadata? = nil,
+         reasoningContent: String? = nil,
+         provenance: InputProvenance? = nil) {
         self.id = id; self.role = role; self.text = text; self.toolCalls = toolCalls
         self.toolResult = toolResult; self.timestamp = timestamp; self.metadata = metadata
+        self.reasoningContent = reasoningContent
+        // Default provenance per role so callers that don't supply it still
+        // participate in the policy. User messages coming in through
+        // `ChatViewModel.send` default to `.userChat`; tool-result messages
+        // appended by `AssistantService.send` default to `.toolResult`.
+        if let provenance = provenance {
+            self.provenance = provenance
+        } else {
+            switch role {
+            case .user:      self.provenance = .userChat
+            case .tool:      self.provenance = .toolResult
+            case .system:    self.provenance = .systemInstruction
+            case .assistant: self.provenance = nil
+            }
+        }
+    }
+
+    // Explicit coding so the new `provenance` and `reasoningContent` fields
+    // round-trip while older persisted conversations (which don't have them)
+    // still decode. Legacy messages inherit the role-based default computed
+    // in `init`.
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, toolCalls, toolResult, timestamp, metadata, reasoningContent, provenance
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(UUID.self, forKey: .id)
+        let role = try c.decode(MessageRole.self, forKey: .role)
+        let text = try c.decode(String.self, forKey: .text)
+        let toolCalls = try c.decodeIfPresent([ToolCall].self, forKey: .toolCalls)
+        let toolResult = try c.decodeIfPresent(ToolResultPayload.self, forKey: .toolResult)
+        let timestamp = try c.decode(Date.self, forKey: .timestamp)
+        let metadata = try c.decodeIfPresent(MessageMetadata.self, forKey: .metadata)
+        let reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
+        let provenance = try c.decodeIfPresent(InputProvenance.self, forKey: .provenance)
+        self.init(
+            id: id, role: role, text: text, toolCalls: toolCalls,
+            toolResult: toolResult, timestamp: timestamp, metadata: metadata,
+            reasoningContent: reasoningContent,
+            provenance: provenance
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(text, forKey: .text)
+        try c.encodeIfPresent(toolCalls, forKey: .toolCalls)
+        try c.encodeIfPresent(toolResult, forKey: .toolResult)
+        try c.encode(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(metadata, forKey: .metadata)
+        try c.encodeIfPresent(reasoningContent, forKey: .reasoningContent)
+        try c.encodeIfPresent(provenance, forKey: .provenance)
     }
 
     var isUser: Bool { role == .user }
@@ -88,7 +168,11 @@ enum ToolValue: Codable, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .string(let s): return s
-        case .number(let n): return n.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(n)) : String(n)
+        case .number(let n):
+            if n.truncatingRemainder(dividingBy: 1) == 0, let i = Int(exactly: n) {
+                return String(i)
+            }
+            return String(n)
         case .boolean(let b): return b ? "true" : "false"
         case .null: return "null"
         case .array(let arr):
@@ -102,7 +186,7 @@ enum ToolValue: Codable, Equatable, CustomStringConvertible {
         }
     }
     var stringValue: String? { if case .string(let s) = self { return s }; return nil }
-    var intValue: Int? { if case .number(let n) = self { return Int(n) }; return nil }
+    var intValue: Int? { if case .number(let n) = self { return Int(exactly: n.rounded()) }; return nil }
     var doubleValue: Double? { if case .number(let n) = self { return n }; return nil }
     var boolValue: Bool? { if case .boolean(let b) = self { return b }; return nil }
     var arrayValue: [ToolValue]? { if case .array(let a) = self { return a }; return nil }
@@ -149,11 +233,12 @@ enum ToolValue: Codable, Equatable, CustomStringConvertible {
     /// shapes rather than throwing — keeps the deserialize path forgiving.
     static func from(jsonObject: Any) -> ToolValue {
         if let s = jsonObject as? String { return .string(s) }
-        if let b = jsonObject as? Bool { return .boolean(b) }
-        if let n = jsonObject as? Double { return .number(n) }
-        if let n = jsonObject as? Int { return .number(Double(n)) }
+        // NSNumber check MUST come before Bool/Double/Int because Swift's
+        // `as? Bool` succeeds for NSNumber(0) and NSNumber(1), silently
+        // mistyping JSON integers 0/1 as booleans. We discriminate via
+        // objCType: "c" (signed char) is the internal representation
+        // JSONSerialization uses for `true`/`false`.
         if let n = jsonObject as? NSNumber {
-            // NSNumber straddles Bool and Double in JSON; check the objCType.
             let typeChar = String(cString: n.objCType)
             if typeChar == "c" { return .boolean(n.boolValue) }
             return .number(n.doubleValue)
@@ -200,12 +285,10 @@ struct MessageMetadata: Codable, Equatable {
     /// the active pricing table. Nil for messages produced before the cost
     /// governor was wired in or for providers with no listed pricing.
     var costUSD: Double?
-    /// Set to true when the message was produced (or its tool calls were executed)
-    /// while shadow mode was active. The chat bubble uses this to render the
-    /// dashed-border / "(would have)" treatment even after the run ends and
-    /// shadow mode is toggled back off. Optional so existing persisted
-    /// conversations decode unchanged.
-    var wasShadow: Bool?
+    // (`wasShadow` removed 2026-04-30 — Plan Mode runs tools for real, so
+    // there's no "would have" tag to carry forward. Old persisted
+    // conversations with `wasShadow` populated decode unchanged because
+    // Codable ignores unknown keys.)
     /// Result of `GroundingChecker` for this message: "verified", "corrected",
     /// or "unknown". Drives the green pill / red correction note in the chat
     /// bubble. Nil for messages produced before grounding was wired in or
@@ -261,6 +344,16 @@ struct StreamingMetrics: Equatable {
     /// Anthropic prompt-cache hits / OpenAI `cached_tokens`. Driving the cache
     /// hit-rate counter in the tool audit panel.
     var cacheReadInputTokens: Int = 0
+    /// Final stop reason from the provider:
+    ///   Anthropic: `end_turn` / `max_tokens` / `stop_sequence` / `tool_use` / `pause_turn` / `refusal`
+    ///   OpenAI:    `stop` / `length` / `tool_calls` / `content_filter` / `refusal`
+    ///   Gemini:    `STOP` / `MAX_TOKENS` / `SAFETY` / `RECITATION` / `MALFORMED_FUNCTION_CALL` / ...
+    /// Nil while the stream is in progress; populated on the final delta.
+    var stopReason: String?
+    /// OpenAI `refusal` content. Streamed in `choices[0].delta.refusal` for
+    /// safety-refused completions. Surface to the user so a refusal doesn't
+    /// look like an empty response.
+    var refusalText: String = ""
 
     var elapsedSeconds: Double { Date().timeIntervalSince(startTime) }
     var tokensPerSecond: Double {
@@ -379,6 +472,29 @@ struct Conversation: Identifiable, Codable, Equatable {
     /// records that pre-date the privacy field still decode as full-persistence
     /// chats — see the custom `init(from:)` below.
     var privacy: ConversationPrivacy
+    /// Snapshot of the effective autonomy level taken on the first turn of
+    /// this conversation. Nil until the first turn lands so a freshly-created
+    /// conversation inherits the current global / project setting; once
+    /// recorded the value is sticky for the rest of the conversation so a
+    /// mid-flight global change cannot retroactively loosen permission for
+    /// in-flight tool calls. See `AutonomyResolver.resolve`.
+    var recordedAutonomyLevel: AutonomyLevel?
+    /// Project this conversation belongs to. Nil = unfiled (matches the
+    /// "no project" / Default behavior for older conversations). Set when the
+    /// user creates a chat from inside a project's detail view, or via the
+    /// "Move to project…" context menu in the sidebar. Sidebar filtering uses
+    /// this directly when present, falling back to the legacy `folderName ==
+    /// project.name` proxy for chats created before this field existed.
+    var projectID: UUID?
+    /// Durable summary of the user's original ask + explicitly stated
+    /// constraints (sentences containing markers like "must", "only",
+    /// "remember", "never"). Built on the first user turn by
+    /// `StickyPreambleExtractor.build` and refreshed by `ContextCompactor`
+    /// before old turns are dropped, so load-bearing constraints survive
+    /// even when their original turn is summarized away. Capped at ~600
+    /// tokens by the extractor. Nil = never built (no user messages yet,
+    /// or legacy conversation pre-dating this field).
+    var stickyPreamble: String?
 
     init(id: UUID = UUID(), title: String = "New Conversation", messages: [AssistantMessage] = [],
          profileID: UUID? = nil, collaborationSession: CollaborationSession? = nil,
@@ -388,7 +504,10 @@ struct Conversation: Identifiable, Codable, Equatable {
          compactedHistory: [CompactedSegment]? = nil,
          parentID: UUID? = nil,
          forkedFromMessageID: UUID? = nil,
-         privacy: ConversationPrivacy = .normal) {
+         privacy: ConversationPrivacy = .normal,
+         recordedAutonomyLevel: AutonomyLevel? = nil,
+         projectID: UUID? = nil,
+         stickyPreamble: String? = nil) {
         self.id = id; self.title = title; self.messages = messages
         self.profileID = profileID; self.collaborationSession = collaborationSession
         self.isPinned = isPinned; self.folderName = folderName
@@ -398,6 +517,9 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.parentID = parentID
         self.forkedFromMessageID = forkedFromMessageID
         self.privacy = privacy
+        self.recordedAutonomyLevel = recordedAutonomyLevel
+        self.projectID = projectID
+        self.stickyPreamble = stickyPreamble
     }
 
     /// Custom decoder so older conversation JSON without the `privacy` field
@@ -418,11 +540,15 @@ struct Conversation: Identifiable, Codable, Equatable {
         self.parentID = try c.decodeIfPresent(UUID.self, forKey: .parentID)
         self.forkedFromMessageID = try c.decodeIfPresent(UUID.self, forKey: .forkedFromMessageID)
         self.privacy = try c.decodeIfPresent(ConversationPrivacy.self, forKey: .privacy) ?? .normal
+        self.recordedAutonomyLevel = try c.decodeIfPresent(AutonomyLevel.self, forKey: .recordedAutonomyLevel)
+        self.projectID = try c.decodeIfPresent(UUID.self, forKey: .projectID)
+        self.stickyPreamble = try c.decodeIfPresent(String.self, forKey: .stickyPreamble)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, messages, profileID, collaborationSession, isPinned, folderName
         case createdAt, updatedAt, sourcePlatform, compactedHistory, parentID, forkedFromMessageID, privacy
+        case recordedAutonomyLevel, projectID, stickyPreamble
     }
 
     /// True if this conversation was forked from another.
@@ -448,16 +574,31 @@ struct Conversation: Identifiable, Codable, Equatable {
 
 actor ConversationStore {
     static let shared = ConversationStore()
-    private let dir: URL
+    private let initialBase: URL?
     private let searchIndex: ConversationSearchIndex
 
+    /// Lazy-resolved storage directory. Re-evaluated on every access so a
+    /// singleton constructed BEFORE workspace adoption (typical app startup
+    /// ordering) starts using the post-adoption Conversations/ path the
+    /// moment the workspace is adopted, instead of pinning the
+    /// pre-adoption Application Support fallback for the whole session.
+    /// Fixes: "Conversation could not be saved: The folder 'UUID.json'
+    /// doesn't exist" — the actor had captured a path that pointed at a
+    /// directory which didn't yet exist (or never existed) post-migration.
+    private var dir: URL {
+        if let initialBase { return initialBase }
+        return BiscuitsStorage.directory(named: "v2/Conversations")
+    }
+
     init(
-        base: URL = BiscuitsStorage.directory(named: "v2/Conversations"),
+        base: URL? = nil,
         searchIndex: ConversationSearchIndex = .shared
     ) {
-        self.dir = base
+        self.initialBase = base
         self.searchIndex = searchIndex
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Best-effort ensure-exists. Real ensure happens on every save via
+        // `BiscuitsStorage.directory(named:)` which itself runs
+        // `createDirectory(withIntermediateDirectories: true)`.
     }
     func save(_ c: Conversation) throws {
         // Privacy gate: ephemeral and incognito conversations never touch
@@ -474,7 +615,17 @@ actor ConversationStore {
             Task { await index.remove(id: id) }
             return
         }
-        try BiscuitsStorage.makeEncoder().encode(c).write(to: dir.appendingPathComponent("\(c.id.uuidString).json"), options: .atomic)
+        // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112/#113): narrow
+        // the conversation-file birth mode to 0600 via umask wrap. Conversations
+        // carry the full user+assistant transcript including tool outputs — the
+        // brief 0644 window between atomic rename and setAttributes was readable
+        // by any local process during the race.
+        let convURL = dir.appendingPathComponent("\(c.id.uuidString).json")
+        let convData = try BiscuitsStorage.makeEncoder().encode(c)
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
+        try convData.write(to: convURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: convURL.path)
         // Keep the FTS index in sync — fire-and-forget so a slow index write
         // never blocks the user-visible save path.
         let conversation = c
@@ -496,7 +647,16 @@ actor ConversationStore {
         return all.filter { $0.profileID == nil || $0.profileID == profileID }
     }
     func delete(id: UUID) {
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(id.uuidString).json"))
+        let url = dir.appendingPathComponent("\(id.uuidString).json")
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            // Log the failure so it's observable — the prior `try?` silently
+            // swallowed errors, causing conversations to reappear on next load
+            // while the FTS index and PrivacyRegistry had already dropped them.
+            BiscuitsLog.storage.error("Failed to delete conversation \(id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return
+        }
         let index = searchIndex
         Task { await index.remove(id: id) }
         PrivacyRegistry.shared.unregister(id)
@@ -559,7 +719,7 @@ actor ConversationStore {
         guard let conversation = load(id: id) else { throw ExportError.notFound }
         let filename = ConversationExporter.filename(for: conversation, format: format)
         do {
-            let data = try ConversationExporter.render(conversation, as: format)
+            let data = try await ConversationExporter.render(conversation, as: format)
             return ExportPayload(filename: filename, data: data)
         } catch {
             throw ExportError.renderFailed(error.localizedDescription)

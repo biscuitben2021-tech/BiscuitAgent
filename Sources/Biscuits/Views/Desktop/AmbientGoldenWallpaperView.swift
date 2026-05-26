@@ -10,6 +10,14 @@ import SwiftUI
 struct AmbientGoldenWallpaperView: View {
     @EnvironmentObject var vmState: VMState
     @EnvironmentObject var chatVM: ChatViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // BUG FIX (anti-pattern #3 + open issue #2): suspend the wallpaper's
+    // animation pipeline when the app moves to the background. There's no
+    // user-visible reason to burn CPU/GPU drawing 6 orbs into an occluded
+    // window, and the wallpaper was previously a third concurrent timer
+    // alongside AgentActivityPanel + VoiceControlHUDView even when the
+    // user wasn't looking at Biscuits.
+    @Environment(\.scenePhase) private var scenePhase
 
     let desktopSize: CGSize
 
@@ -17,6 +25,11 @@ struct AmbientGoldenWallpaperView: View {
     @State private var startTime: Date = Date()
 
     private let orbCount = 6
+
+    /// 30 Hz was overkill for slow Lissajous drift; the visible motion is
+    /// indistinguishable from 15 Hz and the halved tick rate cuts main-
+    /// thread work in half. Reduce Motion still bypasses the timer entirely.
+    private static let timelineInterval: Double = 1.0 / 15.0
 
     private var ballState: AgentAnimationState {
         switch chatVM.speechService.state {
@@ -26,24 +39,49 @@ struct AmbientGoldenWallpaperView: View {
         }
     }
 
+    /// Pause the wallpaper animation when the agent is mid-turn (its UI
+    /// pipeline is contending with TextKit and Combine churn already) OR
+    /// when the window is not in the foreground. Reduce Motion is the
+    /// orthogonal "user opted out" signal handled below.
+    private var shouldAnimate: Bool {
+        guard scenePhase == .active else { return false }
+        return vmState.session.agentState.status == .idle
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let t = timeline.date.timeIntervalSince(startTime)
-            ZStack {
-                ForEach(orbs) { orb in
-                    GoldenCircleView(state: ballState, size: orb.size)
-                        .frame(width: orb.size, height: orb.size)
-                        .opacity(orb.opacity)
-                        .position(
-                            x: orbX(orb: orb, time: t, width: desktopSize.width),
-                            y: orbY(orb: orb, time: t, height: desktopSize.height)
-                        )
+        Group {
+            if reduceMotion || !shouldAnimate {
+                orbLayer(time: 0)
+            } else {
+                TimelineView(.animation(minimumInterval: Self.timelineInterval)) { timeline in
+                    orbLayer(time: timeline.date.timeIntervalSince(startTime))
                 }
             }
         }
         .allowsHitTesting(false)
         .onAppear { seedOrbs() }
         .onChange(of: desktopSize) { _ in seedOrbs() }
+    }
+
+    private func orbLayer(time: Double) -> some View {
+        ZStack {
+            ForEach(orbs) { orb in
+                // BUG FIX (anti-pattern #3): each orb's inner GoldenCircleView
+                // would otherwise mount its own 60Hz TimelineView+Canvas.
+                // With 6 orbs that's 6 concurrent 60Hz draw loops layered
+                // under the wallpaper's own 30Hz outer TimelineView — a main-
+                // thread saturator on top of the chat pipeline. The orbs
+                // already drift via the outer time parameter; their inner
+                // state animation is decorative-only here, so we pause it.
+                GoldenCircleView(state: ballState, size: orb.size, paused: true)
+                    .frame(width: orb.size, height: orb.size)
+                    .opacity(orb.opacity)
+                    .position(
+                        x: orbX(orb: orb, time: time, width: desktopSize.width),
+                        y: orbY(orb: orb, time: time, height: desktopSize.height)
+                    )
+            }
+        }
     }
 
     // MARK: - Drift math

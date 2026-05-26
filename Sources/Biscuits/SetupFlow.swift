@@ -123,7 +123,7 @@ final class SetupViewModel: ObservableObject {
 
         // Save API key to Keychain if provided
         if !resolvedKey.isEmpty {
-            KeychainHelper.shared.saveAPIKey(resolvedKey, for: selectedProvider.rawValue)
+            CredentialStore.shared.saveAPIKey(resolvedKey, for: selectedProvider.rawValue)
         }
 
         // Create and activate the profile (this calls profile.asSettings() which sets base fields)

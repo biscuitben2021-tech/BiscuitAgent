@@ -12,11 +12,22 @@ struct ToolInstallView: View {
     @State private var isInstalling = false
     @State private var installOutput = ""
     @State private var selectedCategory: String?
+    // BUG FIX: hold the in-flight install Task so we can cancel it when the
+    // sheet is dismissed mid-install; otherwise the Task keeps running and
+    // attempts to write to `installOutput`/`isInstalling` after the view
+    // is gone (harmless for value state, but it also keeps the bridge busy
+    // and corrupts `vmToolRegistry.scan` ordering).
+    @State private var currentInstallTask: Task<Void, Never>? = nil
 
     @Environment(\.dismiss) private var dismiss
 
     /// All category keys, in display order.
     private let categoryOrder = ["ai", "dev", "lang", "util", "data"]
+
+    // BUG FIX: cap rendered install output (anti-pattern #5). `npm i -g` and
+    // `apk add` can spew tens of MB of progress lines, which would otherwise
+    // stall the sheet.
+    private let installOutputCap = 32_768
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,6 +40,13 @@ struct ToolInstallView: View {
         }
         .frame(minWidth: 560, idealWidth: 640, minHeight: 480, idealHeight: 600)
         .background(Color(nsColor: .controlBackgroundColor))
+        // BUG FIX: cancel any in-flight install Task when the sheet goes
+        // away, so we don't keep writing to dead @State or leave the bridge
+        // busy with a command whose UI is gone.
+        .onDisappear {
+            currentInstallTask?.cancel()
+            currentInstallTask = nil
+        }
     }
 
     // MARK: - Header
@@ -210,7 +228,9 @@ struct ToolInstallView: View {
                     .font(.system(size: 14))
             } else {
                 Button {
-                    Task { await installTool(tool) }
+                    // BUG FIX: stash the Task so onDisappear can cancel it.
+                    currentInstallTask?.cancel()
+                    currentInstallTask = Task { await installTool(tool) }
                 } label: {
                     Text("Install")
                         .font(.system(size: 10, weight: .medium))
@@ -243,7 +263,9 @@ struct ToolInstallView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
                 Button {
-                    Task { await runCustomInstall() }
+                    // BUG FIX: stash the Task so onDisappear can cancel it.
+                    currentInstallTask?.cancel()
+                    currentInstallTask = Task { await runCustomInstall() }
                 } label: {
                     if isInstalling {
                         ProgressView()
@@ -257,7 +279,9 @@ struct ToolInstallView: View {
 
             if !installOutput.isEmpty {
                 ScrollView {
-                    Text(installOutput)
+                    // BUG FIX: render the capped string, not the raw
+                    // `installOutput` (which may be MBs from npm/pip).
+                    Text(cappedInstallOutput)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -275,11 +299,15 @@ struct ToolInstallView: View {
     // MARK: - Filtering
 
     private func filteredTools(for category: String) -> [VMCLITool] {
-        var tools = vmToolRegistry.catalogTools.filter { $0.category == category }
-
+        // BUG FIX: early-out BEFORE building the per-category array. The
+        // original code allocated and filtered the full catalog only to
+        // discard it when the chip was unselected — wasted O(n) per chip
+        // on every render.
         if let selected = selectedCategory, selected != category {
             return []
         }
+
+        var tools = vmToolRegistry.catalogTools.filter { $0.category == category }
 
         if !searchText.isEmpty {
             let query = searchText.lowercased()
@@ -293,23 +321,54 @@ struct ToolInstallView: View {
         return tools
     }
 
+    /// BUG FIX: clamp install output to `installOutputCap` for rendering.
+    /// The full text is preserved in `installOutput` so future copy/export
+    /// is unaffected.
+    private var cappedInstallOutput: String {
+        let s = installOutput
+        if s.count <= installOutputCap { return s }
+        // Show the tail — install errors are at the bottom, which is what
+        // the user usually wants to see.
+        return "[Truncated — showing last \(installOutputCap) chars]\n"
+            + String(s.suffix(installOutputCap))
+    }
+
     // MARK: - Actions
 
     private func installTool(_ tool: VMCLITool) async {
         guard let bridge = vmState.linuxBridge else { return }
         isInstalling = true
+        // BUG FIX: guarantee `isInstalling` clears even if this Task is
+        // cancelled mid-flight. Without `defer`, the Run/Install buttons
+        // remained disabled forever after a cancel.
+        defer { isInstalling = false }
         installOutput = "Installing \(tool.displayName)...\n"
 
         let result = await bridge.exec(tool.installCommand, timeout: 120)
+        // BUG FIX: if cancelled while bridge.exec was running, drop the
+        // stale result instead of writing into a dismissed view.
+        if Task.isCancelled { return }
         installOutput += result.stdout
         if result.exitCode != 0 {
+            // BUG FIX (MEDIUM): a non-zero exit with empty stdout used to
+            // leave the user with no diagnostic at all — `bridge.exec`
+            // merges stderr into stdout via `2>&1` so the install_output
+            // SHOULD have the diagnostic, but `apk` / `pip` / `npm` can
+            // exit non-zero before producing any output (DNS failure,
+            // missing toolchain, sandbox-denied write). Tell the user what
+            // command was run and suggest the manual fallback so they
+            // aren't stuck guessing.
+            if result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                installOutput += "\n(No output — installer aborted before printing diagnostics.)"
+                installOutput += "\nCommand attempted: \(tool.installCommand)"
+            }
             installOutput += "\nInstall failed (exit \(result.exitCode))"
         } else {
             installOutput += "\nInstall complete."
         }
 
+        if Task.isCancelled { return }
         await vmToolRegistry.detectNewInstalls(afterCommand: tool.installCommand)
-        isInstalling = false
     }
 
     private func runCustomInstall() async {
@@ -318,18 +377,28 @@ struct ToolInstallView: View {
         guard !command.isEmpty else { return }
 
         isInstalling = true
+        // BUG FIX: same defer pattern as installTool — see comment above.
+        defer { isInstalling = false }
         installOutput = "Running: \(command)\n"
 
         let result = await bridge.exec(command, timeout: 120)
+        if Task.isCancelled { return }
         installOutput += result.stdout
         if result.exitCode != 0 {
+            // BUG FIX (MEDIUM): same empty-stdout-on-failure case as
+            // installTool — surface the attempted command so the user
+            // can retry by hand from the system terminal.
+            if result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                installOutput += "\n(No output — command aborted before printing diagnostics.)"
+                installOutput += "\nCommand attempted: \(command)"
+            }
             installOutput += "\nCommand failed (exit \(result.exitCode))"
         } else {
             installOutput += "\nDone."
         }
 
+        if Task.isCancelled { return }
         await vmToolRegistry.detectNewInstalls(afterCommand: command)
         customInstallCommand = ""
-        isInstalling = false
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Browser app — real web browsing with structured content extraction.
 /// Makes actual HTTP requests, maintains cookies across pages, extracts readable text with links.
@@ -31,14 +32,67 @@ final class VMBrowserApp: VMApp, ObservableObject {
     /// cookies set by sites the agent browses from leaking to unrelated HTTP
     /// subsystems (custom tool bridge, web search, OAuth manager) that share
     /// the process-wide cookie jar.
+    ///
+    /// The session is created with `RedirectValidatingDelegate` so every 3xx
+    /// redirect re-runs `validateURLForFetch` on the new `Location` — without
+    /// this, the initial SSRF allowlist is a one-hop defense and an attacker
+    /// can redirect to `http://169.254.169.254/` or `http://127.0.0.1/` after
+    /// the first hop passed validation.
+    /// Maximum response body size `browser_fetch` will accept. A malicious
+    /// server handing back gigabytes would otherwise OOM the host process via
+    /// `URLSession.data(for:)` buffering the whole body. 10 MB covers every
+    /// reasonable HTML/JSON/feed response; anything larger the agent should
+    /// stream through `download_url` which has its own cap. (Third-pass R3.)
+    static let browserFetchMaxBodyBytes = 10 * 1_048_576
+
     private lazy var browserSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        return URLSession(configuration: config)
+        return URLSession(
+            configuration: config,
+            delegate: RedirectValidatingDelegate(),
+            delegateQueue: nil
+        )
     }()
+
+    /// Session-wide delegate that revalidates every redirect target through
+    /// `validateURLForFetch`. Cancels the redirect (by passing `nil` to the
+    /// completion handler) if the target is private/localhost/link-local/etc.
+    // MARK: - Concurrency
+    // `@unchecked Sendable` is correct because:
+    //  - The delegate carries no mutable state — every `urlSession(...)`
+    //    callback reads its arguments and calls a pure static validator
+    //    (`VMBrowserApp.validateURLForFetch`) before invoking the
+    //    completion handler.
+    //  - URLSession invokes delegate methods on its private operation
+    //    queue (`delegateQueue: nil` lets URLSession pick its own), but
+    //    because the delegate has no instance state to race over, no
+    //    synchronization is required.
+    // No mutable state exists; thread-safety is by-construction.
+    private final class RedirectValidatingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url else {
+                completionHandler(nil)
+                return
+            }
+            do {
+                try VMBrowserApp.validateURLForFetch(url)
+                completionHandler(request)
+            } catch {
+                BiscuitsLog.vm.warning("browser: refusing redirect to disallowed target \(url.absoluteString): \(error.localizedDescription)")
+                completionHandler(nil)
+            }
+        }
+    }
 
     /// Parsed data from the last fetched page.
     private var lastPageData = ParsedPage()
@@ -70,9 +124,9 @@ final class VMBrowserApp: VMApp, ObservableObject {
                 ], required: ["url"]), format: format),
 
             h.tool(name: "browser_search",
-                description: "Search the web. Returns top results with titles, URLs, and snippets. Works out of the box — no API key needed.",
+                description: "Search the web via the in-app browser. Returns top results with titles, URLs, and snippets. Works out of the box — no API key needed. Use ONLY for: search-engine queries (find articles, current events, documentation URLs you don't already know). Do NOT use for: shell commands (use `terminal_run`), checking installed tool versions like `chromium --version` (use `terminal_run`), or opening a specific known URL (use `browser_navigate` / `browser_fetch`). The `query` parameter is REQUIRED — pass a search phrase, not a shell command.",
                 schema: h.schema(properties: [
-                    "query": h.stringProp("Search query")
+                    "query": h.stringProp("Search query (a search phrase, not a shell command)")
                 ], required: ["query"]), format: format),
 
             h.tool(name: "browser_read_page",
@@ -90,12 +144,11 @@ final class VMBrowserApp: VMApp, ObservableObject {
                 ]), format: format),
 
             h.tool(name: "browser_fetch",
-                description: "Fetch a URL with custom options. Use this when browser_navigate fails due to blocking, or when you need to send custom headers. Returns the raw text content.",
+                description: "Fetch a URL with read-only options. Use this when browser_navigate fails due to blocking, or when you need safe custom headers. Returns the raw text content.",
                 schema: h.schema(properties: [
                     "url": h.stringProp("URL to fetch"),
                     "headers": h.stringProp("Optional JSON object of custom headers, e.g. '{\"Accept\": \"text/html\"}'"),
-                    "method": h.stringProp("HTTP method: GET (default), POST, PUT"),
-                    "body": h.stringProp("Request body for POST/PUT requests")
+                    "method": h.stringProp("HTTP method: GET (default) or HEAD. Methods with bodies are intentionally blocked.")
                 ], required: ["url"]), format: format),
 
             h.tool(name: "browser_history",
@@ -161,7 +214,11 @@ final class VMBrowserApp: VMApp, ObservableObject {
             request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
             request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
 
-            let (data, response) = try await browserSession.data(for: request)
+            let (data, response) = try await cappedFetch(
+                request: request,
+                maxBytes: Self.browserFetchMaxBodyBytes,
+                tool: "browser_navigate"
+            )
             isLoading = false
 
             let finalURL = (response as? HTTPURLResponse)?.url ?? url
@@ -257,7 +314,11 @@ final class VMBrowserApp: VMApp, ObservableObject {
         request.httpBody = "q=\(encoded)".data(using: .utf8)
         request.timeoutInterval = 15
 
-        let (data, _) = try await browserSession.data(for: request)
+        let (data, _) = try await browserSession.loggedData(
+            for: request,
+            tool: "browser_search",
+            risk: .tool
+        )
         let html = String(data: data, encoding: .utf8) ?? ""
         return WebSearchTool.parseDuckDuckGoResults(html: html, maxResults: maxResults)
     }
@@ -347,8 +408,12 @@ final class VMBrowserApp: VMApp, ObservableObject {
 
         var request = URLRequest(url: url)
 
-        // HIGH-04: Allowlist HTTP methods to prevent TRACE/CONNECT abuse.
-        let allowedMethods: Set<String> = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+        // Browser tools are permissioned as read-only (`browser_*` is .auto
+        // in PermissionMatrix), so `browser_fetch` must not become a quiet
+        // POST/PUT/PATCH exfiltration or mutation primitive. Keep it to safe
+        // retrieval methods; custom HTTP tools cover write APIs with the
+        // confirmation path.
+        let allowedMethods: Set<String> = ["GET", "HEAD"]
         let requestedMethod = (call.arguments["method"]?.stringValue ?? "GET").uppercased()
         guard allowedMethods.contains(requestedMethod) else {
             return ToolResultPayload(toolCallID: call.id,
@@ -374,31 +439,43 @@ final class VMBrowserApp: VMApp, ObservableObject {
                     BiscuitsLog.vm.warning("browser_fetch: blocked sensitive header '\(key)'")
                     continue
                 }
+                // CRLF / NUL injection guard. SSRFGuardedFetcher also
+                // filters this at the wire-write boundary, but rejecting
+                // here gives a faster failure and keeps the URLRequest
+                // free of poisoned values that could surface in logs.
+                if key.rangeOfCharacter(from: .controlCharacters) != nil ||
+                   value.rangeOfCharacter(from: .controlCharacters) != nil {
+                    BiscuitsLog.vm.warning("browser_fetch: rejected header '\(key)' with control bytes (CRLF / NUL)")
+                    continue
+                }
                 request.setValue(value, forHTTPHeaderField: key)
             }
         }
 
-        // Apply body
-        if let body = call.arguments["body"]?.stringValue {
-            request.httpBody = body.data(using: .utf8)
-            if request.value(forHTTPHeaderField: "Content-Type") == nil {
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            }
+        if call.arguments["body"]?.stringValue != nil {
+            return ToolResultPayload(toolCallID: call.id,
+                content: "Error: browser_fetch is read-only and does not send request bodies. Use a confirmed custom HTTP tool for POST/PUT/PATCH requests.", isError: true)
         }
 
         vmState.updateAgentStatus(.searching, task: "Fetching \(url.host ?? urlString)", appID: "browser")
 
         do {
-            let (data, response) = try await browserSession.data(for: request)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let (data, response) = try await cappedFetch(
+                request: request,
+                maxBytes: Self.browserFetchMaxBodyBytes,
+                tool: "browser_fetch"
+            )
+            let httpResponse = response as? HTTPURLResponse
+            let statusCode = httpResponse?.statusCode ?? 0
             let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
+            let finalURL = httpResponse?.url ?? url
 
             // For HTML responses, parse and extract readable text
             if contentType.contains("text/html") || contentType.contains("xhtml") {
                 let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-                let parsed = Self.parseHTML(html, baseURL: url)
+                let parsed = Self.parseHTML(html, baseURL: finalURL)
                 lastPageData = parsed
-                currentURL = urlString
+                currentURL = finalURL.absoluteString
                 currentTitle = parsed.title
                 currentContent = parsed.readableText
                 let wordCount = currentContent.split(separator: " ").count
@@ -443,6 +520,39 @@ final class VMBrowserApp: VMApp, ObservableObject {
         return ToolResultPayload(toolCallID: call.id, content: "Back to: \(prev.title)\nUse browser_read_page to read the content.")
     }
 
+    // MARK: - Capped Response Fetching
+
+    /// Fetch a URL through `SSRFGuardedFetcher` — the DNS-pinned
+    /// Network.framework path that closes the rebinding TOCTOU window.
+    ///
+    /// **Why not URLSession anymore.** `URLSession.bytes(for:)` resolves the
+    /// hostname at TCP-connect time, independently of the SSRF preflight
+    /// inside `validateResolvedIPNotPrivate`. An attacker who controls the
+    /// authoritative DNS for a hostname can set TTL=0 and swap the answer
+    /// between the preflight resolve and URLSession's resolve, so even
+    /// though preflight saw a public IP, URLSession could connect to a
+    /// private one. `SSRFGuardedFetcher` resolves once via `getaddrinfo`,
+    /// validates every returned address, and creates an `NWConnection`
+    /// directly to the validated IP literal — the kernel uses the literal
+    /// endpoint with no further resolution. For HTTPS the fetcher overrides
+    /// TLS SNI to the original hostname so cert validation is intact.
+    ///
+    /// **What we lose vs URLSession.** No HTTP/2, no HTTP/3, no connection
+    /// reuse, no automatic cookie jar. The browser tool already used an
+    /// ephemeral cookie store and we accept the cost: HTTP/1.1 is
+    /// universally supported and the per-page cost on warm caches is
+    /// imperceptible vs the SSRF reduction.
+    private func cappedFetch(request: URLRequest, maxBytes: Int, tool: String) async throws -> (Data, URLResponse) {
+        let (data, response) = try await SSRFGuardedFetcher.fetch(
+            request: request,
+            maxBytes: maxBytes,
+            maxRedirects: 5,
+            timeout: 30
+        )
+        BiscuitsLog.assistant.debug("\(tool): fetched \(data.count) bytes (DNS-pinned)")
+        return (data, response)
+    }
+
     // MARK: - Real Browser User-Agent
 
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
@@ -463,7 +573,7 @@ final class VMBrowserApp: VMApp, ObservableObject {
         }
     }
 
-    static func validateURLForFetch(_ url: URL) throws {
+    nonisolated static func validateURLForFetch(_ url: URL) throws {
         // 1. Scheme must be http or https
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
             throw BrowserURLError.schemeNotAllowed(url.scheme ?? "none")
@@ -489,8 +599,10 @@ final class VMBrowserApp: VMApp, ObservableObject {
         // or private range (fe80::, fc00::, fd00::, ::1, etc.)
         let strippedHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         if strippedHost.contains(":") {
-            // This is an IPv6 address
-            try validateIPv6NotPrivate(strippedHost)
+            // This is an IPv6 address. RFC 6874 link-local literals can
+            // include a zone identifier (`fe80::1%en0`); strip it before
+            // range validation or the parser misses the link-local prefix.
+            try validateIPv6NotPrivate(stripIPv6ZoneIdentifier(strippedHost))
         }
 
         // 4. Check for private/reserved IPv4 ranges — handles standard
@@ -544,12 +656,74 @@ final class VMBrowserApp: VMApp, ObservableObject {
     /// Check if an IPv4 address (in any notation) is private/reserved.
     /// Handles: dotted-decimal, decimal (e.g., 2130706433 = 127.0.0.1),
     /// and octal (e.g., 0177.0.0.1 = 127.0.0.1).
-    private static func validateIPv4NotPrivate(_ host: String) throws {
-        // Standard dotted-decimal check
-        let octets = host.split(separator: ".").compactMap { UInt8($0) }
-        if octets.count == 4 {
-            try checkIPv4Octets(octets, host: host)
+    ///
+    /// Order of parsing matters: the strict bare-decimal form is checked
+    /// FIRST; any octet with a leading zero (indicating octal) is rejected
+    /// from that fast path and falls through to the octal/hex parser below.
+    /// A prior version of this code accepted `0177.0.0.1` via the permissive
+    /// `UInt8($0)` decimal parse (177.0.0.1 — not private), returned early,
+    /// and never reached the octal branch that would have resolved it to
+    /// 127.0.0.1 (loopback). That was an SSRF bypass because `getaddrinfo`
+    /// / `inet_aton` both parse `0177.0.0.1` as loopback. Canonical parse
+    /// via `inet_pton(AF_INET, ...)` is belt-and-suspenders — if any
+    /// interpretation lands in a private range, reject.
+    nonisolated private static func validateIPv4NotPrivate(_ host: String) throws {
+        let parts = host.split(separator: ".")
+
+        // Ambiguous dotted notation (`0177.0.0.1`, `0x7f.0.0.1`) must be
+        // interpreted before `inet_pton` because Darwin accepts some leading
+        // zero forms as decimal while other network stacks treat them as
+        // octal. If any interpretation points private, reject.
+        if parts.count == 4 && parts.contains(where: { part in
+            let s = String(part)
+            return (s.count > 1 && s.first == "0") || s.hasPrefix("0x") || s.hasPrefix("0X")
+        }) {
+            let parsed = parts.compactMap { part -> UInt8? in
+                let s = String(part)
+                if s.hasPrefix("0x") || s.hasPrefix("0X") {
+                    return UInt8(String(s.dropFirst(2)), radix: 16)
+                } else if s.hasPrefix("0") && s.count > 1 {
+                    return UInt8(s, radix: 8)
+                }
+                return UInt8(s)
+            }
+            guard parsed.count == 4 else {
+                throw BrowserURLError.hostBlocked(host)
+            }
+            try checkIPv4Octets(parsed, host: host)
             return
+        }
+
+        // Canonical reparse via inet_pton: if libc parses this as a valid
+        // IPv4 literal, check the canonical octets. inet_pton itself is
+        // strict dotted-decimal (no octal/hex/single-integer forms) so
+        // this covers the pure legitimate case.
+        if let canonical = canonicalIPv4Octets(host) {
+            try checkIPv4Octets(canonical, host: host)
+            return
+        }
+
+        // Strict dotted-decimal: exactly 4 parts, each a bare decimal with
+        // no leading zero (unless the part is literally "0"). A part like
+        // "0177" is REJECTED from this branch so the octal parser below
+        // can interpret it correctly.
+        if parts.count == 4 {
+            var strictOctets: [UInt8] = []
+            var allStrict = true
+            for part in parts {
+                let s = String(part)
+                // Strict: "0" alone is fine; "0X..." with X a digit is octal/forbidden here.
+                if s.count > 1 && s.first == "0" {
+                    allStrict = false
+                    break
+                }
+                guard let v = UInt8(s) else { allStrict = false; break }
+                strictOctets.append(v)
+            }
+            if allStrict && strictOctets.count == 4 {
+                try checkIPv4Octets(strictOctets, host: host)
+                return
+            }
         }
 
         // Decimal IP notation: a single integer representing the full 32-bit address
@@ -561,30 +735,45 @@ final class VMBrowserApp: VMApp, ObservableObject {
             return
         }
 
-        // Octal notation: each octet prefixed with 0 (e.g., 0177.0.0.1)
-        let parts = host.split(separator: ".")
+        // Octal / hex per-octet notation (e.g. 0177.0.0.1 or 0x7f.0.0.1).
         if parts.count == 4 {
-            let octalOctets = parts.compactMap { part -> UInt8? in
+            let parsed = parts.compactMap { part -> UInt8? in
                 let s = String(part)
-                if s.hasPrefix("0") && s.count > 1 && !s.hasPrefix("0x") {
-                    // Octal
-                    return UInt8(s, radix: 8)
-                } else if s.hasPrefix("0x") || s.hasPrefix("0X") {
-                    // Hex
+                if s.hasPrefix("0x") || s.hasPrefix("0X") {
                     return UInt8(String(s.dropFirst(2)), radix: 16)
+                } else if s.hasPrefix("0") && s.count > 1 {
+                    return UInt8(s, radix: 8)
                 }
                 return UInt8(s)
             }
-            if octalOctets.count == 4 {
-                try checkIPv4Octets(octalOctets, host: host)
+            if parsed.count == 4 {
+                try checkIPv4Octets(parsed, host: host)
             }
+        }
+    }
+
+    /// Canonical parse via `inet_pton(AF_INET, ...)`. Returns the four
+    /// octets in network byte order, or nil if the host string is not a
+    /// valid strict-dotted-decimal IPv4 literal. Used as belt-and-suspenders
+    /// against any future drift in the hand-rolled parser above.
+    nonisolated private static func canonicalIPv4Octets(_ host: String) -> [UInt8]? {
+        var buffer = in_addr()
+        let ok = host.withCString { cstr -> Int32 in
+            withUnsafeMutablePointer(to: &buffer) { ptr in
+                inet_pton(AF_INET, cstr, ptr)
+            }
+        }
+        guard ok == 1 else { return nil }
+        return withUnsafeBytes(of: &buffer) { raw -> [UInt8] in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return [bytes[0], bytes[1], bytes[2], bytes[3]]
         }
     }
 
     /// Shared IPv4 range check for parsed octets. Blocks all private, reserved,
     /// loopback, link-local, multicast, and documentation ranges per IANA
     /// Special-Purpose Address Registry (RFC 6890).
-    private static func checkIPv4Octets(_ octets: [UInt8], host: String) throws {
+    nonisolated private static func checkIPv4Octets(_ octets: [UInt8], host: String) throws {
         guard octets.count == 4 else { return }
         let (a, b, c) = (octets[0], octets[1], octets[2])
         // 10.0.0.0/8 — Private (RFC 1918)
@@ -622,123 +811,55 @@ final class VMBrowserApp: VMApp, ObservableObject {
     /// Check if an IPv6 address is private/reserved. Covers: loopback, link-local,
     /// unique-local, IPv4-mapped, IPv4-compatible, Teredo, 6to4, documentation,
     /// multicast, and the unspecified address.
-    private static func validateIPv6NotPrivate(_ addr: String) throws {
-        let lower = addr.lowercased()
-
-        // :: — unspecified address (equivalent to 0.0.0.0)
-        if lower == "::" || lower == "0:0:0:0:0:0:0:0" || lower == "0000:0000:0000:0000:0000:0000:0000:0000" {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // ::1 — loopback
-        if lower == "::1" || lower == "0:0:0:0:0:0:0:1" || lower == "0000:0000:0000:0000:0000:0000:0000:0001" {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // fe80::/10 — link-local
-        if lower.hasPrefix("fe80:") || lower.hasPrefix("fe90:") ||
-           lower.hasPrefix("fea0:") || lower.hasPrefix("feb0:") {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // fc00::/7 — unique-local (includes fd00::/8)
-        if lower.hasPrefix("fc") || lower.hasPrefix("fd") {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // ::ffff:x.x.x.x — IPv4-mapped IPv6 addresses (RFC 4291 Section 2.5.5.2)
-        // Format: "::ffff:a.b.c.d" where a.b.c.d is the IPv4 address
-        if lower.hasPrefix("::ffff:") {
-            let ipv4Part = String(lower.dropFirst(7))
-            let octets = ipv4Part.split(separator: ".").compactMap { UInt8($0) }
-            if octets.count == 4 {
-                try checkIPv4Octets(octets, host: addr)
+    nonisolated private static func validateIPv6NotPrivate(_ addr: String) throws {
+        let normalized = stripIPv6ZoneIdentifier(addr.lowercased())
+        if normalized.contains("."),
+           let lastColon = normalized.lastIndex(of: ":") {
+            let ipv4Tail = String(normalized[normalized.index(after: lastColon)...])
+            if ipv4Tail.split(separator: ".").count == 4 {
+                try validateIPv4NotPrivate(ipv4Tail)
             }
         }
+        guard let bytes = canonicalIPv6Bytes(normalized) else {
+            throw BrowserURLError.hostBlocked(addr)
+        }
+        try checkIPv6Bytes(bytes, host: addr)
+    }
 
-        // ::ffff:0:x.x.x.x — IPv4-translated addresses (RFC 2765)
-        // Also known as "SIIT" translated format.
-        if lower.hasPrefix("::ffff:0:") {
-            let ipv4Part = String(lower.dropFirst(9))
-            let octets = ipv4Part.split(separator: ".").compactMap { UInt8($0) }
-            if octets.count == 4 {
-                try checkIPv4Octets(octets, host: addr)
+    nonisolated private static func stripIPv6ZoneIdentifier(_ host: String) -> String {
+        let stripped = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard let pct = stripped.firstIndex(of: "%") else { return stripped }
+        return String(stripped[..<pct])
+    }
+
+    nonisolated private static func canonicalIPv6Bytes(_ addr: String) -> [UInt8]? {
+        var buffer = in6_addr()
+        let ok = addr.withCString { cstr -> Int32 in
+            withUnsafeMutablePointer(to: &buffer) { ptr in
+                inet_pton(AF_INET6, cstr, ptr)
             }
         }
+        guard ok == 1 else { return nil }
+        return withUnsafeBytes(of: &buffer) { raw in
+            Array(raw.bindMemory(to: UInt8.self))
+        }
+    }
 
-        // ::x.x.x.x — IPv4-compatible (deprecated but still parseable)
-        // Format: "::a.b.c.d" where a.b.c.d is the IPv4 address
-        if lower.hasPrefix("::") && !lower.hasPrefix("::ffff") {
-            let tail = String(lower.dropFirst(2))
-            let octets = tail.split(separator: ".").compactMap { UInt8($0) }
-            if octets.count == 4 {
-                try checkIPv4Octets(octets, host: addr)
+    /// Parse an IPv6 literal via `inet_pton` and return the first 16-bit hextet
+    /// in host byte order. Used for bit-level range checks (e.g. `fe80::/10`)
+    /// that string-prefix tests would miss on uncompressed or zero-padded forms.
+    nonisolated private static func firstHextetOfIPv6(_ addr: String) -> UInt16? {
+        var buffer = in6_addr()
+        let ok = addr.withCString { cstr -> Int32 in
+            withUnsafeMutablePointer(to: &buffer) { ptr in
+                inet_pton(AF_INET6, cstr, ptr)
             }
         }
-
-        // 2001:db8::/32 — Documentation range (RFC 3849)
-        if lower.hasPrefix("2001:db8:") || lower.hasPrefix("2001:0db8:") {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // 2001:0000::/32 — Teredo tunneling (RFC 4380)
-        // The server and client IPv4 addresses are embedded in the Teredo address
-        // and could be private. Block the entire Teredo range.
-        if lower.hasPrefix("2001:0:") || lower.hasPrefix("2001:0000:") ||
-           (lower.hasPrefix("2001:") && !lower.hasPrefix("2001:db8:") && !lower.hasPrefix("2001:0db8:") &&
-            lower.dropFirst(5).first == "0") {
-            // More precise: 2001:0000::/32 — check the second hextet is 0000
-            let hextets = lower.split(separator: ":")
-            if hextets.count >= 2 {
-                let first = hextets[0]
-                let second = hextets[1]
-                if first == "2001" && (second == "0" || second == "0000" || second == "00" || second == "000") {
-                    throw BrowserURLError.privateIPBlocked(addr)
-                }
-            }
-        }
-
-        // 2002::/16 — 6to4 (RFC 3056). The embedded IPv4 address lives in
-        // bytes 3-6 (the second and third hextets). Extract and validate it.
-        if lower.hasPrefix("2002:") {
-            let hextets = lower.split(separator: ":").map(String.init)
-            if hextets.count >= 3 {
-                // hextets[1] and hextets[2] encode the 4 IPv4 octets as two 16-bit values.
-                // e.g. 2002:c0a8:0001:: encodes 192.168.0.1
-                if let h1 = UInt16(hextets[1], radix: 16), let h2 = UInt16(hextets[2], radix: 16) {
-                    let ipv4Octets: [UInt8] = [
-                        UInt8((h1 >> 8) & 0xFF),
-                        UInt8(h1 & 0xFF),
-                        UInt8((h2 >> 8) & 0xFF),
-                        UInt8(h2 & 0xFF)
-                    ]
-                    try checkIPv4Octets(ipv4Octets, host: addr)
-                }
-            }
-        }
-
-        // ff00::/8 — Multicast
-        if lower.hasPrefix("ff") {
-            throw BrowserURLError.privateIPBlocked(addr)
-        }
-
-        // 100::/64 — Discard prefix (RFC 6666)
-        if lower.hasPrefix("100:") || lower.hasPrefix("0100:") {
-            let hextets = lower.split(separator: ":")
-            if hextets.count >= 1 {
-                let first = hextets[0]
-                if first == "100" || first == "0100" {
-                    throw BrowserURLError.privateIPBlocked(addr)
-                }
-            }
-        }
-
-        // 64:ff9b::/96 — NAT64 well-known prefix (RFC 6052)
-        // The embedded IPv4 address is in the last 32 bits.
-        if lower.hasPrefix("64:ff9b:") {
-            // The last 32 bits are the IPv4 address — extract and validate.
-            // For safety, block the entire NAT64 range.
-            throw BrowserURLError.privateIPBlocked(addr)
+        guard ok == 1 else { return nil }
+        return withUnsafeBytes(of: &buffer) { raw -> UInt16 in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            // Network byte order — first hextet is bytes [0..<2], big-endian.
+            return (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
         }
     }
 
@@ -750,12 +871,15 @@ final class VMBrowserApp: VMApp, ObservableObject {
     /// The check is synchronous (via `getaddrinfo`) and happens before
     /// URLSession makes its own resolution. ALL addresses returned by DNS
     /// are validated — if ANY resolve to a private range, the request is blocked.
-    private static func validateResolvedIPNotPrivate(_ host: String) throws {
+    nonisolated private static func validateResolvedIPNotPrivate(_ host: String) throws {
         // Skip if the host is already an IP literal — already validated above.
-        if host.contains(":") { return } // IPv6 literal
-        let octets = host.split(separator: ".").compactMap { UInt8($0) }
-        if octets.count == 4 { return } // IPv4 literal
-        // Also skip decimal-only hosts that are numeric IPs in alternative notation.
+        // Use `inet_pton` as the canonical detector so obfuscated forms
+        // (`0177.0.0.1`, `0x7f.0.0.1`) are NOT treated as literals here —
+        // they need to fall through to DNS resolution in case libc on this
+        // platform resolves them to a private IP through `getaddrinfo`.
+        let normalizedHost = stripIPv6ZoneIdentifier(host)
+        if normalizedHost.contains(":") { return } // IPv6 literal (strict)
+        if canonicalIPv4Octets(host) != nil { return } // Strict IPv4 literal (already validated)
         if UInt32(host) != nil { return } // Decimal IP notation — already validated
 
         // Perform synchronous DNS resolution via getaddrinfo.
@@ -796,7 +920,7 @@ final class VMBrowserApp: VMApp, ObservableObject {
 
     /// Validate 16 raw bytes of an IPv6 address against all private/reserved ranges.
     /// Used by `validateResolvedIPNotPrivate` to check DNS-resolved addresses.
-    private static func checkIPv6Bytes(_ bytes: [UInt8], host: String) throws {
+    nonisolated private static func checkIPv6Bytes(_ bytes: [UInt8], host: String) throws {
         guard bytes.count == 16 else { return }
 
         // :: — unspecified address

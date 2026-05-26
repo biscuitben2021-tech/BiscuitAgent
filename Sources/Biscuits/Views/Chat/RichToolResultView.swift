@@ -34,7 +34,7 @@ struct RichToolResultView: View {
     private var filename: String { (path as NSString).lastPathComponent }
     private var kind: WorkspaceKind { WorkspaceKind.categorize(path: path) }
 
-    private let accentGold = Color(hex: "#C89B3C")
+    private let accentGold = DesignSystem.accent
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -140,17 +140,39 @@ struct RichToolResultView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 28))
                 .foregroundColor(.orange)
-        } else {
+        } else if isImageOrPDF {
             // FilePreviewView runs its load off-main and already handles
-            // the VM path → host URL hop via LinuxBridge, so we get
-            // thumbnail rendering for free across every previewable file
-            // type (image/PDF/markdown/etc.).
+            // the VM path → host URL hop via LinuxBridge.
+            //
+            // BUG FIX (anti-pattern #9): only mount the heavy preview pane
+            // for image/PDF kinds. Mounting it for markdown/text/etc. inside
+            // a 72×72 clip still triggers full intrinsic-size layout of the
+            // entire file body even when only 72×72 is visible — large agent
+            // outputs would stall the chat thread. For non-image/PDF kinds,
+            // render a static SF Symbol glyph instead.
             FilePreviewView(
                 source: .vmPath(path),
                 thumbnail: true,
                 maxDimension: 160,
                 showsHeader: false
             )
+        } else {
+            Image(systemName: kind.systemImage)
+                .font(.system(size: 28))
+                .foregroundColor(accentGold.opacity(0.85))
+        }
+    }
+
+    /// True only for kinds where a real thumbnail render makes sense
+    /// (raster-image-like kinds — image, chart PNGs, or PDFs detected via
+    /// path extension). All other kinds get an SF Symbol so the chat thread
+    /// doesn't pay the cost of laying out a hidden text preview.
+    private var isImageOrPDF: Bool {
+        switch kind {
+        case .image, .chart: return true
+        default:
+            let ext = (path as NSString).pathExtension.lowercased()
+            return ext == "pdf"
         }
     }
 

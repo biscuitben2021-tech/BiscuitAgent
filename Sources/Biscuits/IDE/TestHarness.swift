@@ -204,10 +204,19 @@ final class TestHarness: ObservableObject {
     ) async -> TestRunResult {
         isRunning = true
         let start = Date()
+        // BUG FIX (cargo/pytest stderr summary): cargo test (and several
+        // other Rust/JS runners under `--quiet`) writes its pass/fail
+        // summary line to STDERR, not STDOUT. The bridge's `exec` only
+        // returns stdout, so parsing missed the summary entirely and the
+        // harness fell back to the "exit code 0 = 1 synthetic pass" path.
+        // Merge stderr into stdout at the shell level via `2>&1` so the
+        // parser sees both streams. Wrap with `sh -c '... 2>&1'` so the
+        // user-supplied `command` doesn't have to worry about quoting.
+        let mergedCommand = "sh -c '\(command.replacingOccurrences(of: "'", with: "'\\''")) 2>&1'"
         // Tests can take a while; cap at 5 minutes so a hanging suite doesn't
         // freeze the autonomous loop forever. Per-runner timeout knobs would
         // be nicer but this is the safe upper bound.
-        let exec = await bridge.exec(command, timeout: 300)
+        let exec = await bridge.exec(mergedCommand, timeout: 300)
         let durationMs = Date().timeIntervalSince(start) * 1000
         let parsed = parseOutput(exec.stdout, flavour: flavour, exitCode: exec.exitCode)
         isRunning = false
@@ -308,14 +317,28 @@ final class TestHarness: ObservableObject {
         _ filter: String,
         to detected: IDEWorkspace.DetectedTestCommand
     ) -> String {
-        let escaped = filter.replacingOccurrences(of: "'", with: "")
+        // Test-name filters are identifier-shaped by every runner we support
+        // (swift test --filter, pytest -k, jest -t, cargo test, go test -run,
+        // ruby -e). Restrict to a conservative allowlist so a filter value can
+        // NEVER escape the single-quoted shell context. Any reject falls back
+        // to running the full suite — safer than smuggling shell metachars.
+        // The earlier `replacingOccurrences(of: "'", with: "")` was weak:
+        // it preserved backticks, `$()`, `;`, `&`, newlines, `|`.
+        // This function is not currently wired to any agent tool, but the
+        // defence stays with the function in case a future commit exposes it.
+        let allowed = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:.#/-")
+        if filter.isEmpty || filter.rangeOfCharacter(from: allowed.inverted) != nil {
+            return detected.command
+        }
+        let safe = filter // already guaranteed to contain no shell metachars
         switch detected.flavour {
-        case .swift:  return detected.command + " --filter '\(escaped)'"
-        case .pytest: return detected.command + " -k '\(escaped)'"
-        case .node:   return detected.command + " -- -t '\(escaped)'"
-        case .cargo:  return detected.command + " '\(escaped)'"
-        case .go:     return detected.command + " -run '\(escaped)'"
-        case .ruby:   return detected.command + " -e '\(escaped)'"
+        case .swift:  return detected.command + " --filter '\(safe)'"
+        case .pytest: return detected.command + " -k '\(safe)'"
+        case .node:   return detected.command + " -- -t '\(safe)'"
+        case .cargo:  return detected.command + " '\(safe)'"
+        case .go:     return detected.command + " -run '\(safe)'"
+        case .ruby:   return detected.command + " -e '\(safe)'"
         case .generic: return detected.command
         }
     }

@@ -72,23 +72,58 @@ final class SkillEvolver {
                                     benchmark: await skillStore.loadBenchmark(skillID: idString))
         try? await skillStore.saveVersion(snapshot, skillID: idString)
 
-        // Build the trace summary
+        // Build the trace summary. Credentials-gated tools (credentials_*,
+        // history_read) carry decrypted secret material in their output. This
+        // summary feeds an LLM whose response becomes the new SKILL.md body —
+        // persisted to disk and replayed into every future turn's system
+        // prompt. Leaking an 80-char output prefix is enough to carry an API
+        // key or TOTP seed verbatim into a world-readable skill body. Same
+        // threat model as fixes #98 / #99 / #104 / #111.
+        // BUG FIX: redact for credentials-gated tools regardless of error
+        // status — FIX mode is most often invoked precisely BECAUSE the call
+        // failed, and the error message routinely echoes the input secret
+        // ("invalid key 'sk-...' for service X").
         let traceSummary = executionTrace.prefix(10).map { call in
             let status = call.isError ? "ERROR" : "OK"
-            return "\(call.toolName) -> [\(status)] \(call.output.prefix(80))"
+            if AssistantToolRouter.isCredentialsGatedTool(call.toolName) {
+                return "\(call.toolName) -> [\(status)] [REDACTED — credentials-gated tool]"
+            }
+            let output = Self.redactSensitive(
+                String(call.output.prefix(80)),
+                replacement: "[REDACTED — possible secret in tool output]"
+            )
+            return "\(call.toolName) -> [\(status)] \(output)"
         }.joined(separator: "\n")
 
         // Recent lessons that might be relevant
         let recentLessons = lessonsStore.recentLessons(limit: 3)
-            .map { "- \($0.body)" }
+            .map {
+                "- \(Self.redactSensitive($0.body, replacement: "[REDACTED — possible secret in recent lesson]"))"
+            }
             .joined(separator: "\n")
+
+        // BUG FIX (HIGH-1): `failureContext` is built by
+        // `SelfLearningCoordinator.extractFailureContext` which only redacts
+        // user-pasted secrets when `conversationTouchedCredentials == true`.
+        // If the user typed a credential directly into chat (e.g. "use my
+        // OpenAI key sk-..." without ever invoking `credentials_*`), the raw
+        // userPrompt flows verbatim into `failureContext`, then into the
+        // reflection LLM, then into the persisted SKILL.md body that replays
+        // into every future system prompt. Apply the same sensitive-pattern
+        // scrubber unconditionally at this persistence boundary — the
+        // trade-off is some over-redaction of innocent messages mentioning
+        // "password", which is acceptable for SLL persistence.
+        let scrubbedFailureContext = Self.redactSensitive(
+            failureContext,
+            replacement: "[REDACTED — possible secret in failure context]"
+        )
 
         let systemPrompt = """
         This skill was used but the task failed. Patch the skill with minimal changes \
         to prevent this failure. Do NOT rewrite from scratch -- make targeted fixes.
 
         FAILURE CONTEXT:
-        \(failureContext)
+        \(scrubbedFailureContext)
 
         EXECUTION TRACE:
         \(traceSummary)
@@ -97,8 +132,8 @@ final class SkillEvolver {
 
         Return ONLY valid JSON:
         {
-          "name": "\(manifest.name)",
-          "description": "\(manifest.description)",
+          "name": "\(manifest.name.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))",
+          "description": "\(manifest.description.replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n"))",
           "body": "Updated SKILL.md content with the fix applied"
         }
         """
@@ -106,7 +141,7 @@ final class SkillEvolver {
         do {
             let response = try await skillAuthor.callLLM(
                 system: systemPrompt,
-                user: "Current SKILL.md:\n\(body)"
+                user: "Current SKILL.md:\n\(Self.redactSensitive(body, replacement: "[REDACTED — possible secret in skill body]"))"
             )
 
             guard let newBody = parseFixResponse(response) else {
@@ -171,9 +206,29 @@ final class SkillEvolver {
 
         BiscuitsLog.learning.info("Deriving from skill '\(parentManifest.name)' (DERIVE mode)")
 
+        // See comment on the FIX-mode trace summary above — same redaction
+        // applies to DERIVE, whose output also lands verbatim in a new
+        // SKILL.md body persisted to disk.
+        // BUG FIX: redact for credentials-gated tools regardless of error
+        // status; error paths echo the input secret too.
         let traceSummary = executionTrace.prefix(10).map { call in
-            "\(call.toolName) -> \(call.output.prefix(80))"
+            if AssistantToolRouter.isCredentialsGatedTool(call.toolName) {
+                return "\(call.toolName) -> [REDACTED — credentials-gated tool]"
+            }
+            let output = Self.redactSensitive(
+                String(call.output.prefix(80)),
+                replacement: "[REDACTED — possible secret in tool output]"
+            )
+            return "\(call.toolName) -> \(output)"
         }.joined(separator: "\n")
+
+        // BUG FIX (HIGH-1): same threat model as FIX mode — `contextDifference`
+        // may be derived from raw conversation text and carry user-pasted
+        // secrets through to a persisted SKILL.md body. Scrub unconditionally.
+        let scrubbedContextDifference = Self.redactSensitive(
+            contextDifference,
+            replacement: "[REDACTED — possible secret in context difference]"
+        )
 
         let systemPrompt = """
         This skill was a partial match, but the task required diverging because of \
@@ -181,7 +236,7 @@ final class SkillEvolver {
         the parent skill's structure but adapt the procedure.
 
         CONTEXT DIFFERENCE:
-        \(contextDifference)
+        \(scrubbedContextDifference)
 
         ACTUAL EXECUTION TRACE:
         \(traceSummary)
@@ -202,7 +257,7 @@ final class SkillEvolver {
         do {
             let response = try await skillAuthor.callLLM(
                 system: systemPrompt,
-                user: "Parent SKILL.md:\n\(parentBody)"
+                user: "Parent SKILL.md:\n\(Self.redactSensitive(parentBody, replacement: "[REDACTED — possible secret in parent skill]"))"
             )
 
             guard let parsed = parseDeriveResponse(response, parentManifest: parentManifest,
@@ -247,17 +302,28 @@ final class SkillEvolver {
 
     private func parseFixResponse(_ text: String) -> String? {
         let json = extractJSON(from: text)
-        return json["body"] as? String
+        return (json["body"] as? String).map {
+            Self.redactSensitive($0, replacement: "[REDACTED — possible secret in generated skill]")
+        }
     }
 
     private func parseDeriveResponse(_ text: String, parentManifest: SkillManifest,
                                       parentSkillID: UUID) -> CandidateSkill? {
         let json = extractJSON(from: text)
 
-        let name = json["name"] as? String ?? "\(parentManifest.name)-variant"
-        let description = json["description"] as? String ?? "Variant of \(parentManifest.name)"
-        let triggerDescription = json["trigger_description"] as? String ?? description
-        let body = json["body"] as? String ?? ""
+        let name = Redactor.scrub(json["name"] as? String ?? "\(parentManifest.name)-variant")
+        let description = Self.redactSensitive(
+            json["description"] as? String ?? "Variant of \(parentManifest.name)",
+            replacement: "[REDACTED — possible secret in skill description]"
+        )
+        let triggerDescription = Self.redactSensitive(
+            json["trigger_description"] as? String ?? description,
+            replacement: "[REDACTED — possible secret in skill trigger]"
+        )
+        let body = Self.redactSensitive(
+            json["body"] as? String ?? "",
+            replacement: "[REDACTED — possible secret in generated skill]"
+        )
 
         guard !body.isEmpty else { return nil }
 
@@ -279,10 +345,22 @@ final class SkillEvolver {
                    let expected = raw["expected_contains"] as? String {
                     testCases.append(SkillTestCase(
                         id: i + 1,
-                        prompt: prompt,
-                        expectedOutput: expected,
+                        prompt: Self.redactSensitive(
+                            prompt,
+                            replacement: "[REDACTED — possible secret in skill test prompt]"
+                        ),
+                        expectedOutput: Self.redactSensitive(
+                            expected,
+                            replacement: "[REDACTED — possible secret in skill expected output]"
+                        ),
                         assertions: [
-                            SkillAssertion(text: expected, type: .containsText),
+                            SkillAssertion(
+                                text: Self.redactSensitive(
+                                    expected,
+                                    replacement: "[REDACTED — possible secret in skill assertion]"
+                                ),
+                                type: .containsText
+                            ),
                             SkillAssertion(text: "no error", type: .noError)
                         ]
                     ))
@@ -302,12 +380,15 @@ final class SkillEvolver {
     }
 
     private func extractJSON(from text: String) -> [String: Any] {
-        var jsonString = text
-        if let start = text.range(of: "{"), let end = text.range(of: "}", options: .backwards) {
-            jsonString = String(text[start.lowerBound...end.upperBound])
-        }
-        guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        return obj
+        BiscuitsGuard.safeJSONExtract(from: text)
+    }
+
+    // MARK: - Sensitive-pattern scrub
+
+    /// Returns `text` with each line replaced by a `[REDACTED ...]` marker
+    /// when the line contains a sensitive marker. Per-line granularity so
+    /// surrounding non-sensitive context is preserved for the LLM.
+    private static func redactSensitive(_ text: String, replacement: String) -> String {
+        Redactor.scrubSensitiveLines(text, replacement: replacement)
     }
 }

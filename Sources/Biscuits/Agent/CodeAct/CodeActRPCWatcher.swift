@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - CodeAct RPC Watcher
 
@@ -94,12 +97,22 @@ final class CodeActRPCWatcher {
 
     private func dispatch(requestURL: URL) async {
         let fm = FileManager.default
-        guard let data = try? Data(contentsOf: requestURL) else { return }
+        guard let data = try? Data(contentsOf: requestURL) else {
+            // BUG FIX: previously we returned silently here, leaving the
+            // request file on disk indefinitely. Try to clean it up so the
+            // session directory doesn't accumulate dead requests across
+            // long-running conversations.
+            try? fm.removeItem(at: requestURL)
+            return
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let toolName = obj["tool"] as? String else {
             // Malformed request — write a structured error response so the
             // python side doesn't hang forever.
             writeResponse(for: requestURL, content: "Malformed CodeAct RPC request", isError: true, toolCallID: "")
+            // BUG FIX: also remove the malformed request file so it doesn't
+            // accumulate on disk for the lifetime of the session.
+            try? fm.removeItem(at: requestURL)
             return
         }
         let argsAny = obj["args"] as? [String: Any] ?? [:]
@@ -108,6 +121,63 @@ final class CodeActRPCWatcher {
             args[k] = ToolValue.from(jsonObject: v)
         }
         let call = ToolCall(name: toolName, arguments: args)
+
+        // Pre-dispatch matrix tier check — `executeBypassingMatrix` strips
+        // the `.isBlocked` check so a single `python_act` approval doesn't
+        // cascade into per-line prompts, but `.restricted` and `.blocked`
+        // tiers MUST still hold the line. Python inside a `python_act` block
+        // is LLM-authored, so it's prompt-injectable; without this floor a
+        // poisoned tool result can run host_applescript / credentials_*
+        // (the credentials gate inside `executeBypassingMatrix` covers
+        // credentials specifically, but other restricted/blocked tools like
+        // host_applescript would slip through).
+        if let matrix = router.permissionMatrix {
+            let tier = matrix.permissionLevel(for: call.name, arguments: args)
+            if tier == .restricted || tier == .blocked {
+                let start = Date()
+                let denial = ToolResultPayload(
+                    toolCallID: call.id,
+                    content: "Tool '\(call.name)' is \(tier.rawValue) — cannot be dispatched from python_act without explicit approval. Call it directly from chat to use the standard approval flow.",
+                    isError: true
+                )
+                writeResponse(
+                    for: requestURL,
+                    content: denial.content,
+                    isError: true,
+                    toolCallID: call.id
+                )
+                let duration = Date().timeIntervalSince(start) * 1000
+                eventStore?.log(AgentEvent(
+                    type: .toolCall,
+                    level: .userFacing,
+                    toolName: toolName,
+                    outputStatus: false,
+                    durationMs: duration,
+                    errorCode: "MATRIX_TIER_REJECTED",
+                    metadata: [
+                        "parentToolCallID": parentToolCallID,
+                        "origin": "codeact",
+                        "depth": "1",
+                        "toolCallID": call.id,
+                        "tier": tier.rawValue
+                    ],
+                    conversationID: conversationID.uuidString,
+                    messageID: parentMessageID
+                ))
+                try? fm.removeItem(at: requestURL)
+                return
+            }
+        }
+
+        // If the nested tool is credentials-gated, mark the parent python_act
+        // call as credentials-touching so downstream redaction pipelines
+        // (replay store, FTS5, SLL, memory, export) treat the conversation as
+        // having touched credentials. Without this, the nested tool's output
+        // leaks into every persistence sink because the conversation-level
+        // check only sees the parent "python_act" tool name.
+        if AssistantToolRouter.isCredentialsGatedTool(call.name) {
+            router.markConversationTouchedCredentials()
+        }
 
         let start = Date()
         let result = await router.executeBypassingMatrix(call)
@@ -165,6 +235,16 @@ final class CodeActRPCWatcher {
             return
         }
         // Write atomically so the python poller never reads a half-written file.
+        // TOCTOU guard (drift from fix #91 pattern): response payloads routinely
+        // include decrypted credential output (credentials_read), browser fetch
+        // bodies with secrets pulled from a session cookie, memory KV values, and
+        // any tool result the agent chose to surface into Python. Without the
+        // umask wrap the atomic-write temp file is born 0644 during the
+        // rename→open window. Narrow to 0600 before the write; belt-and-suspenders
+        // setAttributes for any pre-existing file being overwritten.
+        let oldMask = umask(0o077)
+        defer { umask(oldMask) }
         try? data.write(to: respURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: respURL.path)
     }
 }

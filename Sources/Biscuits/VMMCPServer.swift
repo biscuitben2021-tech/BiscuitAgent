@@ -17,12 +17,25 @@ final class VMMCPServer: ObservableObject {
     }
 
     /// Execute any tool call from the model. Routes to the correct app.
+    ///
+    /// NOTE: This class is currently dead code — no call site constructs
+    /// `VMMCPServer` as of audit #22 (2026-04-24). The tool-dispatch path in
+    /// use is `AssistantToolRouter`. The class is retained for reference but
+    /// MUST preserve the credentials-gated redaction below so that any future
+    /// re-wiring cannot regress the protections installed by fixes #98/#99/#105.
     func execute(_ call: ToolCall) async -> ToolResultPayload {
-        vmState.logActivity(.toolCalled, title: call.name, detail: describeArgs(call.arguments))
+        let isCredTool = AssistantToolRouter.isCredentialsGatedTool(call.name)
+        let argsDetail = isCredTool
+            ? "[redacted — credentials-gated tool]"
+            : describeArgs(call.arguments)
+        vmState.logActivity(.toolCalled, title: call.name, detail: argsDetail)
 
         // System-level tools
         if let result = await executeSystemTool(call) {
-            vmState.logActivity(.toolResult, title: call.name, detail: String(result.content.prefix(200)))
+            let resultDetail = isCredTool
+                ? "[redacted — credentials-gated tool]"
+                : String(result.content.prefix(200))
+            vmState.logActivity(.toolResult, title: call.name, detail: resultDetail)
             return result
         }
 
@@ -30,8 +43,11 @@ final class VMMCPServer: ObservableObject {
         for (_, provider) in appProviders {
             if provider.providedToolNames.contains(call.name) {
                 let result = await provider.execute(call)
+                let resultDetail = isCredTool
+                    ? "[redacted — credentials-gated tool]"
+                    : String(result.content.prefix(200))
                 vmState.logActivity(.toolResult, appID: provider.appID,
-                    title: call.name, detail: String(result.content.prefix(200)))
+                    title: call.name, detail: resultDetail)
                 return result
             }
         }
@@ -58,7 +74,8 @@ final class VMMCPServer: ObservableObject {
 
     private let systemToolNames = [
         "vm_open_app", "vm_close_app", "vm_list_windows", "vm_focus_window",
-        "vm_clipboard_read", "vm_clipboard_write", "vm_status", "vm_get_state"
+        "vm_clipboard_read", "vm_clipboard_write", "vm_clipboard_history_read",
+        "vm_status", "vm_get_state"
     ]
 
     private func executeSystemTool(_ call: ToolCall) async -> ToolResultPayload? {
@@ -96,6 +113,16 @@ final class VMMCPServer: ObservableObject {
             vmState.copyToClipboard(text, from: "agent")
             return ok(call, "Copied \(text.count) chars to clipboard")
 
+        case "vm_clipboard_history_read":
+            // Tier 3: in-process ring of the last N agent-driven writes.
+            let history = vmState.clipboardHistory()
+            if history.isEmpty { return ok(call, "(clipboard history empty)") }
+            let iso = ISO8601DateFormatter()
+            let lines = history.enumerated().map { (i, entry) in
+                "[\(i+1)] \(iso.string(from: entry.at))  [\(entry.source)]  \(entry.text)"
+            }
+            return ok(call, lines.joined(separator: "\n"))
+
         case "vm_status":
             let msg = call.arguments["message"]?.stringValue ?? "Working..."
             vmState.updateAgentStatus(.working, task: msg)
@@ -126,6 +153,9 @@ final class VMMCPServer: ObservableObject {
                 schema: h.schema(properties: [:]), format: format),
             h.tool(name: "vm_clipboard_write", description: "Write to the VM clipboard",
                 schema: h.schema(properties: ["text": h.stringProp("Text to copy")], required: ["text"]), format: format),
+            h.tool(name: "vm_clipboard_history_read",
+                description: "Read the last N agent-driven clipboard writes (newest first, up to 20 entries).",
+                schema: h.schema(properties: [:]), format: format),
             h.tool(name: "vm_status", description: "Post a status update the user can see",
                 schema: h.schema(properties: ["message": h.stringProp("Status message")], required: ["message"]), format: format),
             h.tool(name: "vm_get_state", description: "Get full VM state: open windows, files, clipboard",

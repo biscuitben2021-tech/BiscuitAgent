@@ -86,6 +86,9 @@ struct SelfLearningSettingsView: View {
 
                     Toggle("Require Validation", isOn: $settingsStore.settings.selfLearningRequireValidation)
                         .help("Run the full 5-step validation pipeline before adding skills to the library. Disable for speed.")
+
+                    Toggle("Auto-test new skills", isOn: $settingsStore.settings.autoTestNewSkills)
+                        .help("Run the benchmark harness on each newly created skill before promoting it to the library. Catches regressions early but slows skill creation.")
                 } header: {
                     Text("Quality")
                 }
@@ -122,7 +125,9 @@ struct SelfLearningSettingsView: View {
 
     private func runHealthCheck() {
         isRunningHealthCheck = true
-        Task {
+        // BUG FIX: explicitly hop to MainActor for @State write — runHealthCheck()
+        // may return off the main actor.
+        Task { @MainActor in
             await healthMonitor.runHealthCheck()
             isRunningHealthCheck = false
         }

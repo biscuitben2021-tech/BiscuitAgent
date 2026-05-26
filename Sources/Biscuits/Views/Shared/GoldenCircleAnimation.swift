@@ -45,18 +45,36 @@ enum AgentAnimationState: String, CaseIterable, Identifiable {
 struct GoldenCircleView: View {
     let state: AgentAnimationState
     var size: CGFloat = 32
+    /// BUG FIX: when true (or Reduce Motion is on), render a single static frame
+    /// instead of mounting a 60Hz TimelineView+Canvas. Anti-pattern #3: per-row
+    /// 60FPS draw loops saturate the main thread when many instances mount at once.
+    var paused: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        // BUG FIX: gate the TimelineView behind isActive (paused + Reduce Motion).
+        // When inactive, render a single static Canvas frame at t=0 — no animation
+        // pipeline mounted, no per-frame redraw.
+        if paused || reduceMotion {
             Canvas { context, canvasSize in
-                let t = timeline.date.timeIntervalSinceReferenceDate
                 let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
                 let radius = min(canvasSize.width, canvasSize.height) / 2 * 0.85
-
-                drawState(context: &context, center: center, radius: radius, time: t, size: canvasSize)
+                drawState(context: &context, center: center, radius: radius, time: 0, size: canvasSize)
             }
+            .frame(width: size, height: size)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                Canvas { context, canvasSize in
+                    let t = timeline.date.timeIntervalSinceReferenceDate
+                    let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+                    let radius = min(canvasSize.width, canvasSize.height) / 2 * 0.85
+
+                    drawState(context: &context, center: center, radius: radius, time: t, size: canvasSize)
+                }
+            }
+            .frame(width: size, height: size)
         }
-        .frame(width: size, height: size)
     }
 
     // MARK: - State Dispatcher
@@ -425,8 +443,8 @@ struct GoldenCircleView: View {
 
     // MARK: - Colors
 
-    private var goldenColor: Color { Color(hex: "#C89B3C") }
-    private var darkGoldenColor: Color { Color(hex: "#8B6914") }
+    private var goldenColor: Color { DesignSystem.accent }
+    private var darkGoldenColor: Color { DesignSystem.accentHover }
 }
 
 // MARK: - Preview
@@ -450,7 +468,11 @@ struct GoldenCirclePreview: View {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 5), spacing: 12) {
                 ForEach(AgentAnimationState.allCases) { animState in
                     VStack(spacing: 6) {
-                        GoldenCircleView(state: animState, size: 40)
+                        // BUG FIX: only the currently selected (focused) thumbnail
+                        // animates. Others render a static frame to avoid mounting
+                        // 12 simultaneous 60Hz TimelineView+Canvas instances
+                        // (anti-pattern #3).
+                        GoldenCircleView(state: animState, size: 40, paused: selectedState != animState)
                             .frame(width: 50, height: 50)
 
                         Text(animState.label)

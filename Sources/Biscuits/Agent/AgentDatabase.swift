@@ -9,6 +9,14 @@ import GRDB
 /// Schema is built incrementally:
 /// - Phase 1: events, kv_store
 /// - Phase 3: entities, edges, clusters, vectors, memories
+// MARK: - Concurrency
+// `@unchecked Sendable` is correct because:
+//  - `dbPool: DatabasePool` is `let`-bound after init.
+//  - GRDB's `DatabasePool` is documented thread-safe: every read closure
+//    runs on a managed reader queue, every write closure runs serialized
+//    on the dedicated writer queue. WAL mode enables concurrent reads.
+// All mutation goes through GRDB's `DatabasePool` synchronization;
+// no in-memory mutable state exists outside it.
 final class AgentDatabase: @unchecked Sendable {
     let dbPool: DatabasePool
 

@@ -23,7 +23,16 @@ struct HexDumpPreviewPane: View {
             Divider()
 
             ScrollView([.vertical, .horizontal]) {
-                Text(dump)
+                // BUG FIX (the project guardrails UI anti-pattern #5): `dump` comes
+                // from PreviewLoader which generally caps it, but defend
+                // here too — feeding an unbounded multi-MB hex dump
+                // directly into `Text` would force TextKit to measure
+                // the whole string and stall the preview pane.
+                let cap = 262_144  // 256 KB ≈ 4096 lines of formatted hex
+                let rendered: String = dump.count <= cap
+                    ? dump
+                    : String(dump.prefix(cap)) + "\n\n[Hex dump truncated — file is \(dump.count) chars; ask the agent to render a specific byte range for the rest.]"
+                Text(rendered)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.primary.opacity(0.85))
                     .padding(14)

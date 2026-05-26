@@ -1,0 +1,20 @@
+{
+  "name": "k8s-diagnostic-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Kubernetes diagnostics: pod inspection, resource right-sizing, HPA tuning, event correlation, crash-loop diagnosis, image-pull error triage, OOMKilled analysis, DNS and service connectivity checks, and readiness-probe debugging.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "k8s-diagnostic-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "license": "MIT"
+}

@@ -50,11 +50,7 @@ final class MemoryIngestionPipeline {
         let extraction = try await extractFromTranscript(transcript)
 
         // Step 2: Process extracted data
-        try processEntities(extraction.entities, conversationID: conversation.id.uuidString)
-        try processFacts(extraction.facts, conversationID: conversation.id.uuidString)
-        try processPreferences(extraction.preferences, conversationID: conversation.id.uuidString)
-        try processEvents(extraction.events, conversationID: conversation.id.uuidString)
-        try processRelationships(extraction.relationships)
+        try processExtraction(extraction, conversationID: conversation.id.uuidString)
 
         // Log the ingestion
         eventStore?.log(AgentEvent(
@@ -72,12 +68,43 @@ final class MemoryIngestionPipeline {
 
     // MARK: - Transcript Builder
 
+    func redactedTranscriptForPersistence(_ conversation: Conversation) -> String {
+        buildTranscript(conversation)
+    }
+
     private func buildTranscript(_ conversation: Conversation) -> String {
-        conversation.messages.compactMap { msg -> String? in
+        // Compute conversation-level credentials-gating signal once. If any
+        // tool call in the conversation hit a credentials-gated tool, the
+        // assistant's NL replies after that call may echo or paraphrase the
+        // decrypted secret material. We redact assistant text that matches any
+        // sensitive pattern, mirroring SelfLearningCoordinator.renderMessageTextRedacted
+        // from fix #157 and ContextCompactor.renderTranscript from fix #160.
+        let conversationTouchedCredentials = conversation.messages.contains { msg in
+            (msg.toolCalls ?? []).contains { call in
+                AssistantToolRouter.isCredentialsGatedTool(call.name)
+            }
+        }
+
+        return conversation.messages.compactMap { msg -> String? in
             switch msg.role {
-            case .user: return "User: \(msg.text)"
-            case .assistant where !msg.text.isEmpty: return "Assistant: \(msg.text)"
-            default: return nil
+            case .user:
+                let text = conversationTouchedCredentials
+                    ? Redactor.scrubOrRedactSensitiveText(
+                        msg.text,
+                        replacement: "[REDACTED — user message echoed before credentials-gated tool call]"
+                    )
+                    : Redactor.scrub(msg.text)
+                return "User: \(text)"
+            case .assistant where !msg.text.isEmpty:
+                let text = conversationTouchedCredentials
+                    ? Redactor.scrubOrRedactSensitiveText(
+                        msg.text,
+                        replacement: "[REDACTED — assistant text echoed after credentials-gated tool call]"
+                    )
+                    : Redactor.scrub(msg.text)
+                return "Assistant: \(text)"
+            default:
+                return nil
             }
         }.joined(separator: "\n")
     }
@@ -93,7 +120,7 @@ final class MemoryIngestionPipeline {
         var credential = settings.apiKey.trimmedBiscuitsValue
         // For API-key auth, also check Keychain as fallback (key may not be in-memory if loaded from Keychain at launch)
         if credential.isEmpty && settings.authMethod == .apiKey && settings.modelProvider != .none && !settings.modelProvider.isLocal {
-            credential = KeychainHelper.shared.loadAPIKey(for: settings.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
+            credential = CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
         }
         // OAuth users: can't get token in a background detached task — skip ingestion silently
         if credential.isEmpty && settings.authMethod == .oauth {
@@ -123,7 +150,14 @@ final class MemoryIngestionPipeline {
         let body: [String: Any]
 
         if settings.modelProvider.usesAnthropicAPI {
-            let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages")!
+            // BUG FIX: previously `URL(string: ...)!`. `resolvedBaseURL` is
+            // user-supplied; a garbage value crashes the whole memory pipeline
+            // (and every other subsystem that calls it). Throw cleanly so the
+            // caller can fall back to an empty extraction.
+            guard !settings.resolvedBaseURL.isEmpty,
+                  let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages") else {
+                throw AssistantServiceError.apiError("No Anthropic API endpoint configured.")
+            }
             request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -137,7 +171,11 @@ final class MemoryIngestionPipeline {
             ]
         } else {
             let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let url = URL(string: "\(base)/v1/chat/completions")!
+            // BUG FIX: same crash class as the Anthropic branch above.
+            guard !base.isEmpty,
+                  let url = URL(string: "\(base)/v1/chat/completions") else {
+                throw AssistantServiceError.apiError("No OpenAI API endpoint configured.")
+            }
             request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -150,6 +188,8 @@ final class MemoryIngestionPipeline {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        // SSRF: settings-derived host (LLM provider URL). See audit table in
+        // SSRFGuardedFetcher.swift.
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             return ConversationExtraction(entities: [], facts: [], preferences: [], events: [], relationships: [])
@@ -163,8 +203,15 @@ final class MemoryIngestionPipeline {
     private func extractTextFromLLMResponse(_ data: Data, settings: BiscuitsSettings) throws -> String {
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         if settings.modelProvider.usesAnthropicAPI {
+            // BUG FIX (HIGH): Walk the content array and pick the first block
+            // with `type == "text"`. When extended thinking is enabled,
+            // `content.first` is a thinking block whose payload key is
+            // `thinking`, not `text` — so `content.first?["text"]` returns nil
+            // and the function falls through to "{}". Anthropic guarantees at
+            // least one text block when `stop_reason != tool_use`.
             if let content = json?["content"] as? [[String: Any]],
-               let text = content.first?["text"] as? String { return text }
+               let textBlock = content.first(where: { ($0["type"] as? String) == "text" }),
+               let text = textBlock["text"] as? String { return text }
         } else {
             if let choices = json?["choices"] as? [[String: Any]],
                let message = choices.first?["message"] as? [String: Any],
@@ -174,28 +221,66 @@ final class MemoryIngestionPipeline {
     }
 
     private func parseExtraction(_ text: String) -> ConversationExtraction {
-        // Try to find JSON in the response (LLM might wrap it in markdown code blocks)
-        var jsonString = text
-        if let start = text.range(of: "{"), let end = text.range(of: "}", options: .backwards),
-           start.lowerBound <= end.lowerBound {
-            jsonString = String(text[start.lowerBound...end.lowerBound])
+        let empty = ConversationExtraction(entities: [], facts: [], preferences: [], events: [], relationships: [])
+
+        // BUG FIX (MED-1): the previous brace-balance scan picked the FIRST
+        // `{` and the LAST `}`, which for text like
+        //   "Sure! Here is JSON {foo}. And another {bar} too."
+        // captures the noise between them as a guaranteed parse failure.
+        // Try the whole text first (fast path for clean LLM JSON), then
+        // fall back to the brace-balance slice with a closed/open-range
+        // correctness fix (`upperBound`, not `lowerBound`, for the right
+        // end so the final `}` is included).
+        if let data = text.data(using: .utf8),
+           let result = try? JSONDecoder().decode(ConversationExtraction.self, from: data) {
+            return result
         }
 
-        guard let data = jsonString.data(using: .utf8),
+        guard let start = text.range(of: "{"),
+              let end = text.range(of: "}", options: .backwards),
+              start.lowerBound <= end.lowerBound else {
+            return empty
+        }
+        let sliced = String(text[start.lowerBound..<end.upperBound])
+        guard let data = sliced.data(using: .utf8),
               let result = try? JSONDecoder().decode(ConversationExtraction.self, from: data) else {
-            return ConversationExtraction(entities: [], facts: [], preferences: [], events: [], relationships: [])
+            return empty
         }
         return result
     }
 
     // MARK: - Step 2: Process Extracted Data
 
+    func processExtraction(_ extraction: ConversationExtraction, conversationID: String) throws {
+        try processEntities(extraction.entities, conversationID: conversationID)
+        try processFacts(extraction.facts, conversationID: conversationID)
+        try processPreferences(extraction.preferences, conversationID: conversationID)
+        try processEvents(extraction.events, conversationID: conversationID)
+        try processRelationships(extraction.relationships)
+    }
+
     private func processEntities(_ entities: [ExtractedEntity], conversationID: String) throws {
         for extracted in entities {
+            // BUG FIX (HIGH): guard against empty entity names. An empty name
+            // makes findEntities(matching:) produce `LIKE '%%'` which matches
+            // every entity — `.first` would then reinforce an arbitrary unrelated
+            // entity. Same guard as processRelationships already has.
+            let name = Self.scrubExtractedText(
+                extracted.name,
+                replacement: "[REDACTED — possible secret in memory entity]"
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let attributes = Self.scrubAttributes(extracted.attributes)
+
             let entityType = EntityType(rawValue: extracted.type) ?? .topic
 
             // Check for existing entity with similar name (dedup)
-            let existing = try graph.findEntities(matching: extracted.name, type: entityType)
+            // BUG FIX (HIGH): findEntities uses fuzzy LIKE substring matching.
+            // For writes we need exact-name attribution — the same fix already
+            // applied in processRelationships. Filter to case-insensitive exact
+            // matches before reinforcing.
+            let existing = try graph.findEntities(matching: name, type: entityType)
+                .filter { $0.name.compare(name, options: .caseInsensitive) == .orderedSame }
             if let match = existing.first {
                 // Reinforce existing entity and merge new attributes
                 try graph.reinforceEntity(id: match.id, mergeAttributes: extracted.attributes)
@@ -203,14 +288,15 @@ final class MemoryIngestionPipeline {
                 // Create new entity
                 let entity = GraphEntity(
                     type: entityType,
-                    name: extracted.name,
+                    name: name,
                     confidence: 0.8,
                     source: .documentExtraction,
-                    attributes: extracted.attributes
+                    attributes: attributes
                 )
                 try graph.saveEntity(entity)
                 // Generate embedding for the entity
-                try vectorStore.storeEmbedding(sourceID: entity.id, sourceType: "entity", text: "\(entity.name): \(extracted.attributes?.values.joined(separator: ", ") ?? "")")
+                let attrText = attributes?.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ", ") ?? ""
+                try vectorStore.storeEmbedding(sourceID: entity.id, sourceType: "entity", text: "\(entity.name): \(attrText)")
             }
         }
     }
@@ -224,13 +310,24 @@ final class MemoryIngestionPipeline {
             }
 
             // Check for duplicate/similar existing memory
-            let existing = try graph.memoriesRelatedTo(entityName: fact.subject, limit: 10)
-            let isDuplicate = existing.contains { $0.content.lowercased().contains(fact.fact.lowercased().prefix(30)) }
+            let subject = Self.scrubExtractedText(
+                fact.subject,
+                replacement: "[REDACTED — possible secret in memory fact subject]"
+            )
+            let factText = Self.scrubExtractedText(
+                fact.fact,
+                replacement: "[REDACTED — possible secret in memory fact]"
+            )
+            guard !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !factText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+
+            let existing = try graph.memoriesRelatedTo(entityName: subject, limit: 10)
+            let isDuplicate = existing.contains { $0.content.lowercased().contains(factText.lowercased().prefix(30)) }
 
             if !isDuplicate {
                 let memory = MemoryRecord(
                     type: .semantic,
-                    content: "\(fact.subject): \(fact.fact)",
+                    content: "\(subject): \(factText)",
                     confidence: confidence,
                     source: confidence > 0.85 ? .explicitStatement : .strongImplication,
                     conversationID: conversationID
@@ -243,14 +340,19 @@ final class MemoryIngestionPipeline {
 
     private func processPreferences(_ preferences: [ExtractedPreference], conversationID: String) throws {
         for pref in preferences {
+            let preference = Self.scrubExtractedText(
+                pref.preference,
+                replacement: "[REDACTED — possible secret in memory preference]"
+            )
+            guard !preference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             // Check for existing similar preference
-            let searchResults = vectorStore.search(query: pref.preference, topK: 3, sourceType: "memory")
+            let searchResults = vectorStore.search(query: preference, topK: 3, sourceType: "memory")
             let hasSimilar = searchResults.contains { $0.similarity > 0.85 }
 
             if !hasSimilar {
                 let memory = MemoryRecord(
                     type: .procedural,
-                    content: pref.preference,
+                    content: preference,
                     confidence: pref.isExplicit ? 0.9 : 0.65,
                     source: pref.isExplicit ? .explicitStatement : .behaviorInference,
                     conversationID: conversationID
@@ -263,9 +365,14 @@ final class MemoryIngestionPipeline {
 
     private func processEvents(_ events: [ExtractedEvent], conversationID: String) throws {
         for event in events {
+            let description = Self.scrubExtractedText(
+                event.description,
+                replacement: "[REDACTED — possible secret in memory event]"
+            )
+            guard !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let memory = MemoryRecord(
                 type: .episodic,
-                content: event.description,
+                content: description,
                 confidence: 0.85,
                 source: .explicitStatement,
                 conversationID: conversationID,
@@ -280,11 +387,38 @@ final class MemoryIngestionPipeline {
         for rel in relationships {
             let edgeType = EdgeType(rawValue: rel.type) ?? .relatedTo
 
-            // Find entities by name
-            let fromEntities = try graph.findEntities(matching: rel.from)
-            let toEntities = try graph.findEntities(matching: rel.to)
+            // BUG FIX: guard against empty entity names. An empty `rel.from`
+            // (or `rel.to`) would make `findEntities(matching:)` produce a
+            // `LIKE '%%'` query that matches every entity — `.first` would
+            // then pick an arbitrary unrelated entity and we'd create a
+            // spurious relationship between two random nodes. Also guards
+            // against self-edges, which the dedup in `ensureEdge` does not
+            // catch and which pollute the graph for traversal.
+            let fromName = Self.scrubExtractedText(
+                rel.from,
+                replacement: "[REDACTED — possible secret in memory relationship]"
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let toName = Self.scrubExtractedText(
+                rel.to,
+                replacement: "[REDACTED — possible secret in memory relationship]"
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !fromName.isEmpty, !toName.isEmpty else { continue }
 
-            if let from = fromEntities.first, let to = toEntities.first {
+            // Find entities by name
+            // BUG FIX (LOW-4): `findEntities(matching:)` uses fuzzy SQL LIKE.
+            // For input "John" the substring match returns BOTH "John Smith"
+            // and "John Doe"; `.first` is arbitrary and a relationship
+            // would land between two unrelated entities sharing a substring.
+            // For writes we want PRECISE attribution — fuzzy retrieval is
+            // fine for read paths but spurious relationships pollute the
+            // graph for traversal. Filter to exact-name matches before
+            // creating the edge.
+            let fromEntities = try graph.findEntities(matching: fromName)
+                .filter { $0.name.compare(fromName, options: .caseInsensitive) == .orderedSame }
+            let toEntities = try graph.findEntities(matching: toName)
+                .filter { $0.name.compare(toName, options: .caseInsensitive) == .orderedSame }
+
+            if let from = fromEntities.first, let to = toEntities.first, from.id != to.id {
                 try graph.ensureEdge(from: from.id, to: to.id, type: edgeType)
             }
         }
@@ -326,5 +460,21 @@ final class MemoryIngestionPipeline {
         )
         try graph.saveMemory(consolidated)
         try vectorStore.storeEmbedding(sourceID: consolidated.id, sourceType: "memory", text: consolidated.content)
+    }
+
+    private static func scrubExtractedText(_ text: String, replacement: String) -> String {
+        Redactor.scrubOrRedactSensitiveText(
+            text.trimmingCharacters(in: .whitespacesAndNewlines),
+            replacement: replacement
+        )
+    }
+
+    private static func scrubAttributes(_ attributes: [String: String]?) -> [String: String]? {
+        attributes?.mapValues {
+            scrubExtractedText(
+                $0,
+                replacement: "[REDACTED — possible secret in memory entity attribute]"
+            )
+        }
     }
 }

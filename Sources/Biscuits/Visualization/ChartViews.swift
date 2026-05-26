@@ -1,6 +1,20 @@
 import SwiftUI
 import Charts
 
+// BUG FIX: cap agent-supplied label/title strings to keep TextKit from
+// measuring 1 MB inputs inside small SwiftUI Text frames (chat-anti-pattern
+// #5 in the project guardrails). `.lineLimit(1)` truncates the rendered glyphs but does
+// NOT bound the measurement; we have to truncate the input.
+private func clampChartLabel(_ s: String) -> String {
+    // BUG FIX (off-by-one): the previous form produced a string of length
+    // `maxLabelChars + 1` (the prefix plus the appended ellipsis). The cap
+    // is supposed to be `maxLabelChars` total; reserve one slot for the
+    // ellipsis when we truncate.
+    if s.count <= VizLimits.maxLabelChars { return s }
+    let keep = max(0, VizLimits.maxLabelChars - 1)
+    return String(s.prefix(keep)) + "…"
+}
+
 // MARK: - Title / Legend helpers
 
 /// Common wrapper applied to every chart: white card background, title at
@@ -20,12 +34,12 @@ struct VizChartCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !title.isEmpty {
-                Text(title)
+                Text(clampChartLabel(title))
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(.black)
             }
             if let subtitle, !subtitle.isEmpty {
-                Text(subtitle)
+                Text(clampChartLabel(subtitle))
                     .font(.system(size: 12))
                     .foregroundColor(.gray)
             }
@@ -158,7 +172,7 @@ struct VizPieChartView: View {
                     .foregroundStyle(by: .value("Label", point.x))
                     .cornerRadius(3)
                     .annotation(position: .overlay) {
-                        Text(point.x)
+                        Text(clampChartLabel(point.x))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.white)
                             .lineLimit(1)
@@ -258,21 +272,43 @@ struct VizHistogramView: View {
 
     private func makeBins() -> [Bin] {
         guard !data.values.isEmpty else { return [] }
-        let binCount = max(1, data.bins ?? 10)
-        let sorted = data.values.sorted()
-        // swiftlint:disable:next force_unwrapping
+        // BUG FIX: clamp agent-supplied bin count (1...maxHistogramBins) so a
+        // pathological `bins: 1_000_000` doesn't allocate a 1M-element array
+        // and produce 1M chart bars (SwiftUI Charts stalls). Clamp also
+        // protects against zero/negative bin counts.
+        let binCount = min(VizLimits.maxHistogramBins, max(1, data.bins ?? 10))
+        // BUG FIX: cap input value count so a multi-megabyte values array
+        // doesn't pin the main actor sorting / binning.
+        let valuesCapped = data.values.count <= VizLimits.maxHistogramValues
+            ? data.values
+            : Array(data.values.prefix(VizLimits.maxHistogramValues))
+        // BUG FIX: drop NaN / non-finite inputs before sorting / binning —
+        // NaN comparisons are undefined and would corrupt the sort order
+        // and the (v - minV) / step idx math. Also handle empty-after-filter.
+        let finiteValues = valuesCapped.filter { $0.isFinite }
+        guard !finiteValues.isEmpty else { return [] }
+        let sorted = finiteValues.sorted()
+        // sorted is non-empty above so first/last are safe.
         let minV = sorted.first ?? 0
-        // swiftlint:disable:next force_unwrapping
         let maxV = sorted.last ?? 0
         // Guard against degenerate input (all values identical) so we don't
         // divide by zero below.
         guard maxV > minV else {
-            return [Bin(label: "\(formatNum(minV))", count: data.values.count)]
+            return [Bin(label: "\(formatNum(minV))", count: finiteValues.count)]
         }
         let step = (maxV - minV) / Double(binCount)
+        // BUG FIX: guard against zero step (paranoid — maxV > minV is already
+        // checked, but if both are huge and binCount=1 this still divides cleanly).
+        guard step > 0 else {
+            return [Bin(label: "\(formatNum(minV))-\(formatNum(maxV))", count: finiteValues.count)]
+        }
         var counts = Array(repeating: 0, count: binCount)
-        for v in data.values {
+        for v in finiteValues {
             var idx = Int((v - minV) / step)
+            // BUG FIX: clamp BOTH sides — for v < minV (can't happen after
+            // sort but defensive against later inputs) idx could go negative
+            // and crash with negative array index.
+            if idx < 0 { idx = 0 }
             if idx >= binCount { idx = binCount - 1 }
             counts[idx] += 1
         }
@@ -295,9 +331,14 @@ struct VizHeatmapView: View {
     let data: VizHeatmapData
 
     var body: some View {
+        // BUG FIX: clamp agent-supplied cell count so a 1M-cell heatmap can't
+        // stall the SwiftUI Charts layout pipeline.
+        let cells = data.cells.count <= VizLimits.maxHeatmapCells
+            ? data.cells
+            : Array(data.cells.prefix(VizLimits.maxHeatmapCells))
         VizChartCard(title: data.title) {
             Chart {
-                ForEach(Array(data.cells.enumerated()), id: \.offset) { _, cell in
+                ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
                     RectangleMark(
                         x: .value(data.xLabel ?? "Column", cell.column),
                         y: .value(data.yLabel ?? "Row", cell.row)

@@ -107,7 +107,7 @@ final class HealthCheckService: ObservableObject {
         if s.authMethod == .apiKey {
             // Check in-memory first, then fall back to Keychain (key may not be in memory after restart)
             let effectiveKey = s.apiKey.trimmedBiscuitsValue.isEmpty
-                ? KeychainHelper.shared.loadAPIKey(for: s.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
+                ? CredentialStore.shared.loadAPIKey(for: s.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
                 : s.apiKey.trimmedBiscuitsValue
             if effectiveKey.isEmpty {
                 update("auth", status: .fail, detail: "API key is empty", fix: .editConfig)
@@ -122,8 +122,11 @@ final class HealthCheckService: ObservableObject {
                 update("auth", status: .pass, detail: "API key present (\(effectiveKey.prefix(8))...)")
             }
         } else if s.authMethod == .oauth {
-            // Check for stored OAuth token
-            if let token = KeychainHelper.shared.loadAPIKey(for: "oauth_\(s.modelProvider.rawValue)"),
+            // Check for stored OAuth token. The storage key is
+            // "oauth_token_<provider>" (set by OAuthManager.saveToken).
+            // Using loadAPIKey(for: "oauth_...") would prepend "api_key_"
+            // and miss the real key.
+            if let token = CredentialStore.shared.load(key: "oauth_token_\(s.modelProvider.rawValue)"),
                !token.isEmpty {
                 update("auth", status: .pass, detail: "OAuth token stored")
             } else {
@@ -172,51 +175,19 @@ final class HealthCheckService: ObservableObject {
     }
 
     private func checkVM() {
-        checks.append(HealthCheck(id: "vm_boot", category: .vm, label: "VM Boot Assets", status: .running, detail: "Checking..."))
-
-        let vmDir = BiscuitsStorage.directory(named: "v2/LinuxVM")
-        let kernelPath = vmDir.appendingPathComponent("vmlinuz")
-        let rootfsPath = vmDir.appendingPathComponent("rootfs.img")
-
-        let kernelExists = FileManager.default.fileExists(atPath: kernelPath.path)
-        let rootfsExists = FileManager.default.fileExists(atPath: rootfsPath.path)
-
-        if kernelExists && rootfsExists {
-            // Check rootfs size
-            let attrs = try? FileManager.default.attributesOfItem(atPath: rootfsPath.path)
-            let size = (attrs?[.size] as? UInt64) ?? 0
-            let sizeMB = size / (1024 * 1024)
-            update("vm_boot", status: .pass, detail: "Kernel + rootfs present (\(sizeMB) MB)")
-        } else if !kernelExists && !rootfsExists {
-            update("vm_boot", status: .fail, detail: "Missing vmlinuz and rootfs.img", fix: .installAssets)
-        } else if !kernelExists {
-            update("vm_boot", status: .fail, detail: "Missing vmlinuz kernel", fix: .installAssets)
-        } else {
-            update("vm_boot", status: .fail, detail: "Missing rootfs.img disk image", fix: .installAssets)
-        }
-
-        // VM running state
-        checks.append(HealthCheck(id: "vm_state", category: .vm, label: "VM Status", status: .running, detail: "Checking..."))
-        if let bridge = linuxBridge {
-            if bridge.isReady {
-                update("vm_state", status: .pass, detail: "Linux VM running and ready")
-            } else if bridge.isBooting {
-                update("vm_state", status: .warn, detail: "VM is currently booting")
-            } else {
-                update("vm_state", status: .warn, detail: "VM not started (will boot on first use)")
-            }
-        } else {
-            update("vm_state", status: .warn, detail: "LinuxBridge not initialized")
-        }
-
-        // Shared folder
-        checks.append(HealthCheck(id: "vm_shared", category: .vm, label: "Shared Folder", status: .running, detail: "Checking..."))
-        let sharedDir = BiscuitsStorage.directory(named: "v2/LinuxTransfer")
-        if FileManager.default.fileExists(atPath: sharedDir.path) {
-            update("vm_shared", status: .pass, detail: sharedDir.path)
-        } else {
-            update("vm_shared", status: .warn, detail: "Shared folder missing — will be created on boot")
-        }
+        // Legacy Linux-VM backend. The active backend is AgentOS (native
+        // sandbox-exec + host filesystem), so `vmlinuz` / `rootfs.img` are
+        // NOT required for the app to function. Historically this surfaced
+        // a red "Missing vmlinuz and rootfs.img" fail banner with an Install
+        // button that downloaded the Linux VM boot assets. After the
+        // AgentOS pivot those assets are vestigial, and the banner was pure
+        // noise the user could not meaningfully resolve. The previous
+        // in-function `vm_shared` / `vm_state` checks (LinuxBridge state,
+        // shared transfer folder) fell in the same bucket and were removed
+        // with them. If a Linux VM opt-in ever returns, re-introduce these
+        // behind a settings flag like `settings.useLinuxVMBackend` and gate
+        // this whole function on it. See commit history for the original
+        // three-check implementation.
     }
 
     private func checkApps() {
@@ -323,7 +294,7 @@ final class HealthCheckService: ObservableObject {
 
         // 2. Credentials valid — check Keychain as fallback for API key (may not be in-memory after restart)
         let effectiveKey = s.apiKey.trimmedBiscuitsValue.isEmpty && s.authMethod == .apiKey
-            ? KeychainHelper.shared.loadAPIKey(for: s.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
+            ? CredentialStore.shared.loadAPIKey(for: s.modelProvider.rawValue)?.trimmedBiscuitsValue ?? ""
             : s.apiKey.trimmedBiscuitsValue
         var authCheck = HealthCheck(id: "cap_auth", category: .auth, label: "Credentials Valid", status: .running, detail: "")
         if effectiveKey.isEmpty && s.authMethod == .apiKey {
@@ -331,7 +302,7 @@ final class HealthCheckService: ObservableObject {
         } else {
             do {
                 // Try listing models or a minimal API call
-                let valid = try await testAuth(settings: s)
+                let valid = try await testAuth(settings: s, effectiveCredential: effectiveKey)
                 authCheck.status = valid ? .pass : .fail
                 authCheck.detail = valid ? "Credentials accepted" : "Credentials rejected"
             } catch {
@@ -354,7 +325,7 @@ final class HealthCheckService: ObservableObject {
         var completionCheck = HealthCheck(id: "cap_completion", category: .model, label: "Completion Works", status: .running, detail: "")
         if authCheck.status == .pass {
             do {
-                let works = try await testCompletion(settings: s)
+                let works = try await testCompletion(settings: s, effectiveCredential: effectiveKey)
                 completionCheck.status = works ? .pass : .fail
                 completionCheck.detail = works ? "Got response from model" : "Empty response"
             } catch {
@@ -369,7 +340,7 @@ final class HealthCheckService: ObservableObject {
         var toolCheck = HealthCheck(id: "cap_tools", category: .model, label: "Tool Use Supported", status: .running, detail: "")
         if completionCheck.status == .pass {
             do {
-                let supported = try await testToolUse(settings: s)
+                let supported = try await testToolUse(settings: s, effectiveCredential: effectiveKey)
                 toolCheck.status = supported ? .pass : .warn
                 toolCheck.detail = supported ? "Tool use confirmed" : "Model may not support tool use"
             } catch {
@@ -385,8 +356,8 @@ final class HealthCheckService: ObservableObject {
 
     // MARK: - Network Tests
 
-    private func testAuth(settings s: BiscuitsSettings) async throws -> Bool {
-        let credential = s.authMethod == .apiKey ? s.apiKey : ""
+    private func testAuth(settings s: BiscuitsSettings, effectiveCredential: String? = nil) async throws -> Bool {
+        let credential = effectiveCredential ?? (s.authMethod == .apiKey ? s.apiKey.trimmedBiscuitsValue : "")
         let base = s.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if s.modelProvider == .anthropic || s.resolvedBaseURL.contains("anthropic") {
             guard let url = URL(string: "\(base)/v1/messages") else {
@@ -419,8 +390,8 @@ final class HealthCheckService: ObservableObject {
         }
     }
 
-    private func testCompletion(settings s: BiscuitsSettings) async throws -> Bool {
-        let credential = s.authMethod == .apiKey ? s.apiKey : ""
+    private func testCompletion(settings s: BiscuitsSettings, effectiveCredential: String? = nil) async throws -> Bool {
+        let credential = effectiveCredential ?? (s.authMethod == .apiKey ? s.apiKey.trimmedBiscuitsValue : "")
         let base = s.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if s.modelProvider == .anthropic || s.resolvedBaseURL.contains("anthropic") {
             guard let url = URL(string: "\(base)/v1/messages") else {
@@ -462,8 +433,8 @@ final class HealthCheckService: ObservableObject {
         }
     }
 
-    private func testToolUse(settings s: BiscuitsSettings) async throws -> Bool {
-        let credential = s.authMethod == .apiKey ? s.apiKey : ""
+    private func testToolUse(settings s: BiscuitsSettings, effectiveCredential: String? = nil) async throws -> Bool {
+        let credential = effectiveCredential ?? (s.authMethod == .apiKey ? s.apiKey.trimmedBiscuitsValue : "")
         let base = s.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let testTool: [String: Any] = [
             "name": "test_ping",

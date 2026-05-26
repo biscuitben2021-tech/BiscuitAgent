@@ -6,7 +6,12 @@ struct WorkspaceFolderSettingsView: View {
     var folderManager: WorkspaceFolderManager?
     @EnvironmentObject private var settingsStore: BiscuitsSettingsStore
     @State private var isAdding = false
-    @State private var lastError: String?
+    // BUG FIX (LOW): the previous `lastError` @State was read in the body
+    // but never written — `addFolder()` returns nil for both "user
+    // cancelled" and "operation failed", so the view couldn't distinguish
+    // them anyway. Surface a one-line note that explains the state instead
+    // of leaving dead UI plumbing for future maintainers to puzzle over.
+    @State private var lastInfoMessage: String?
 
     private let gold = Color(hex: "C89B3C")
 
@@ -73,9 +78,23 @@ struct WorkspaceFolderSettingsView: View {
             HStack {
                 Button(action: {
                     isAdding = true
-                    Task {
-                        _ = await folderManager?.addFolder()
+                    lastInfoMessage = nil
+                    // BUG FIX: hop to MainActor for @State mutation; addFolder()
+                    // can resume on a non-main executor depending on its impl.
+                    Task { @MainActor in
+                        let added = await folderManager?.addFolder()
                         isAdding = false
+                        // BUG FIX (LOW): give the user feedback when
+                        // `addFolder()` returned nil — without this the
+                        // spinner just disappeared with no signal whether
+                        // the picker was cancelled or the add silently
+                        // failed (duplicate folder, bookmark failure).
+                        // The detailed cause is logged via BiscuitsLog;
+                        // surface a generic hint so the user knows to
+                        // check the log if they didn't cancel.
+                        if added == nil && folderManager != nil {
+                            lastInfoMessage = "No folder added. (If you didn't cancel the picker, check the log for details.)"
+                        }
                     }
                 }) {
                     Label("Add Folder...", systemImage: "plus.circle")
@@ -90,11 +109,11 @@ struct WorkspaceFolderSettingsView: View {
                 Spacer()
             }
 
-            // Error display
-            if let error = lastError {
-                Text(error)
+            // Status display
+            if let message = lastInfoMessage {
+                Text(message)
                     .font(.caption)
-                    .foregroundColor(.red)
+                    .foregroundColor(.secondary)
             }
 
             Divider()

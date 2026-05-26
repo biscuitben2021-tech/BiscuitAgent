@@ -16,10 +16,17 @@ struct AutonomousResumeBannerView: View {
         snapshot.tasks.filter { $0.status == "completed" }.count
     }
 
-    private var formattedAge: String {
+    // BUG FIX: hoist `RelativeDateTimeFormatter` to a static. The banner
+    // is mounted while autonomous tasks run; the formatter was previously
+    // rebuilt on every `body` re-evaluation as task state mutated.
+    private static let ageFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
-        return formatter.localizedString(for: snapshot.updatedAt, relativeTo: Date())
+        return formatter
+    }()
+
+    private var formattedAge: String {
+        Self.ageFormatter.localizedString(for: snapshot.updatedAt, relativeTo: Date())
     }
 
     private var titleText: String {
@@ -34,7 +41,7 @@ struct AutonomousResumeBannerView: View {
             HStack(spacing: 10) {
                 Image(systemName: "bolt.badge.clock.fill")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("You had a task running")
                         .font(.system(size: 12, weight: .semibold))
@@ -54,7 +61,7 @@ struct AutonomousResumeBannerView: View {
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C89B3C"))
+                .tint(DesignSystem.accent)
                 .controlSize(.small)
 
                 Button(action: onViewPlan) {
@@ -76,11 +83,11 @@ struct AutonomousResumeBannerView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(hex: "#C89B3C").opacity(0.10))
+                .fill(DesignSystem.accent.opacity(0.10))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(hex: "#C89B3C").opacity(0.35), lineWidth: 0.75)
+                .stroke(DesignSystem.accent.opacity(0.35), lineWidth: 0.75)
         )
     }
 }
@@ -96,13 +103,21 @@ struct ResumePlanInspectorView: View {
     let onDiscard: () -> Void
     let onClose: () -> Void
 
+    /// the project guardrails anti-pattern #5 guard — every unbounded Text in this
+    /// view (originalRequest, overallGoal, redirection lines) is fed
+    /// through this cap so a long agent-generated string can't blow
+    /// up TextKit measurement inside the sheet.
+    static func capped(_ text: String, max: Int = 16_384) -> String {
+        text.count <= max ? text : String(text.prefix(max)) + "\n\n[Truncated — \(text.count - max) more chars]"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
             HStack(spacing: 10) {
                 Image(systemName: "bolt.badge.clock.fill")
                     .font(.headline)
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Interrupted autonomous run")
                         .font(.headline)
@@ -126,7 +141,7 @@ struct ResumePlanInspectorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     section(title: "Original request") {
-                        Text(snapshot.originalRequest)
+                        Text(Self.capped(snapshot.originalRequest))
                             .font(.system(size: 13))
                             .foregroundColor(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,7 +154,7 @@ struct ResumePlanInspectorView: View {
 
                     if snapshot.overallGoal != snapshot.originalRequest {
                         section(title: "Overall goal") {
-                            Text(snapshot.overallGoal)
+                            Text(Self.capped(snapshot.overallGoal))
                                 .font(.system(size: 13))
                                 .foregroundColor(.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -159,7 +174,7 @@ struct ResumePlanInspectorView: View {
                                         Image(systemName: "arrow.turn.down.right")
                                             .font(.system(size: 10))
                                             .foregroundColor(.secondary)
-                                        Text(line)
+                                        Text(Self.capped(line, max: 4096))
                                             .font(.system(size: 12))
                                             .foregroundColor(.primary)
                                     }
@@ -198,7 +213,7 @@ struct ResumePlanInspectorView: View {
                     Label("Resume", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C89B3C"))
+                .tint(DesignSystem.accent)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(16)
@@ -243,7 +258,7 @@ struct ResumePlanInspectorView: View {
         .padding(.horizontal, 10)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(isCurrent ? Color(hex: "#C89B3C").opacity(0.12) : Color.clear)
+                .fill(isCurrent ? DesignSystem.accent.opacity(0.12) : Color.clear)
         )
     }
 
@@ -261,10 +276,10 @@ struct ResumePlanInspectorView: View {
                 .foregroundColor(.secondary)
         case "inProgress":
             Image(systemName: "circle.dotted")
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
         default:
             Image(systemName: isCurrent ? "circle.fill" : "circle")
-                .foregroundColor(isCurrent ? Color(hex: "#C89B3C") : .secondary)
+                .foregroundColor(isCurrent ? DesignSystem.accent : .secondary)
         }
     }
 }

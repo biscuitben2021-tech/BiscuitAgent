@@ -12,23 +12,66 @@ enum ModelRequestBuilder {
     // MARK: - Message Format Builders
 
     /// Build messages in OpenAI/generic format (also used for Google Gemini before conversion).
-    static func buildOpenAIMessages(_ msgs: [AssistantMessage]) -> [[String: Any]] {
-        msgs.compactMap { msg -> [String: Any]? in
+    /// `provider` controls per-provider quirks like the DeepSeek `reasoning_content` echo.
+    static func buildOpenAIMessages(_ msgs: [AssistantMessage], provider: ModelProvider = .openAI) -> [[String: Any]] {
+        var result: [[String: Any]] = []
+        var pendingToolCallIDs: [String] = []
+        var pendingToolCallIDSet: Set<String> = []
+
+        func flushMissingToolResults() {
+            guard !pendingToolCallIDs.isEmpty else { return }
+            for id in pendingToolCallIDs {
+                result.append(Self.syntheticOpenAIToolResultMessage(toolCallID: id))
+            }
+            pendingToolCallIDs.removeAll()
+            pendingToolCallIDSet.removeAll()
+        }
+
+        for msg in msgs {
             switch msg.role {
-            case .user: return ["role": "user", "content": msg.text]
+            case .user:
+                flushMissingToolResults()
+                result.append(["role": "user", "content": msg.text])
             case .assistant:
+                flushMissingToolResults()
                 var entry: [String: Any] = ["role": "assistant", "content": msg.text]
                 if let tc = msg.toolCalls, !tc.isEmpty {
                     entry["tool_calls"] = tc.map { ["id": $0.id, "type": "function",
                         "function": ["name": $0.name, "arguments": serialize($0.arguments)]] as [String: Any] }
+                    pendingToolCallIDs = tc.map(\.id)
+                    pendingToolCallIDSet = Set(pendingToolCallIDs)
                 }
-                return entry
+                // DeepSeek's documented `deepseek-reasoner` contract is the OPPOSITE
+                // of what we used to do here: per the DeepSeek API docs, the API
+                // returns `reasoning_content` for inspection but it MUST NOT be
+                // included in subsequent assistant turns. Echoing it back triggers
+                // 400 "context length" / "invalid message" errors and double-bills
+                // the user for the same reasoning tokens. OpenAI doesn't have this
+                // field at all and ignores it. Only attach `reasoning_content` if
+                // the provider is one that explicitly documents accepting it on
+                // input — currently none of the providers we ship do, so this is
+                // a deliberate no-op until a provider lands that requires it.
+                _ = msg.reasoningContent  // intentionally not echoed
+                result.append(entry)
             case .tool:
-                guard let r = msg.toolResult else { return nil }
-                return ["role": "tool", "tool_call_id": r.toolCallID, "content": r.content]
-            case .system: return nil
+                guard let r = msg.toolResult else { continue }
+                guard pendingToolCallIDSet.contains(r.toolCallID) else {
+                    // A tool message without the immediately preceding assistant
+                    // tool_call is invalid for OpenAI. This can happen after
+                    // history windowing or manual transcript edits; drop it rather
+                    // than sending a request the API will reject.
+                    continue
+                }
+                result.append(Self.openAIToolResultMessage(r))
+                pendingToolCallIDSet.remove(r.toolCallID)
+                pendingToolCallIDs.removeAll { $0 == r.toolCallID }
+            case .system:
+                continue
             }
         }
+
+        flushMissingToolResults()
+        return result
     }
 
     /// Build messages in Anthropic content-block format.
@@ -38,7 +81,12 @@ enum ModelRequestBuilder {
         for msg in msgs {
             switch msg.role {
             case .user:
-                result.append(["role": "user", "content": msg.text])
+                // Anthropic rejects empty user content with 400. Substitute a single
+                // space (the documented minimum non-empty content) — losing the
+                // empty turn entirely is worse because conversation continuity
+                // breaks (the next assistant turn loses its anchoring).
+                let safe = msg.text.isEmpty ? " " : msg.text
+                result.append(["role": "user", "content": safe])
             case .assistant:
                 var contentBlocks: [[String: Any]] = []
                 if !msg.text.isEmpty {
@@ -53,12 +101,19 @@ enum ModelRequestBuilder {
                         contentBlocks.append(["type": "tool_use", "id": call.id, "name": call.name, "input": input])
                     }
                 }
-                if contentBlocks.isEmpty { contentBlocks.append(["type": "text", "text": ""]) }
+                // Anthropic 400s on assistant messages with empty text content blocks.
+                // Skip the message entirely rather than synthesising an empty block —
+                // dropping an empty assistant turn is harmless because there was no
+                // model output to preserve.
+                if contentBlocks.isEmpty { continue }
                 result.append(["role": "assistant", "content": contentBlocks])
             case .tool:
                 guard let r = msg.toolResult else { continue }
-                // Anthropic: tool results go in a user message with tool_result content blocks
-                let block: [String: Any] = ["type": "tool_result", "tool_use_id": r.toolCallID, "content": r.content]
+                // Anthropic: tool results go in a user message with tool_result content blocks.
+                // Set `is_error: true` when the tool failed so Claude can self-correct
+                // (per Anthropic guidance — strongly recommended for Claude 3.5+).
+                var block: [String: Any] = ["type": "tool_result", "tool_use_id": r.toolCallID, "content": r.content]
+                if r.isError { block["is_error"] = true }
                 // Check if the previous entry is already a user message with tool_result blocks (batch them)
                 if let lastIdx = result.indices.last,
                    (result[lastIdx]["role"] as? String) == "user",
@@ -130,7 +185,10 @@ enum ModelRequestBuilder {
         guard !baseURL.isEmpty, let url = URL(string: "\(baseURL)/v1/chat/completions") else {
             throw AssistantServiceError.apiError("No API endpoint configured. Go to Settings and set your provider.")
         }
-        let model = settings.resolvedModelName
+        // `wireModelName` swaps in `deepseek-reasoner` when the user has
+        // toggled Thinking Mode on for the stock DeepSeek API and is on
+        // `deepseek-chat`; everywhere else it equals `resolvedModelName`.
+        let model = settings.wireModelName
         let tokenKey = settings.openAIChatTokenParameterName
         var body: [String: Any] = ["model": model,
             "messages": [["role": "system", "content": system]] + messages, tokenKey: settings.maxTokensPerMessage]
@@ -138,6 +196,25 @@ enum ModelRequestBuilder {
         if stream {
             body["stream"] = true
             body["stream_options"] = ["include_usage": true]
+        }
+        // Thinking-mode parameter selection depends on the provider:
+        //  • Real OpenAI o-series / gpt-5 reasoning models accept
+        //    `reasoning_effort: "low" | "medium" | "high"` (not `thinking`).
+        //    Sending `thinking: {type: "enabled"}` to OpenAI returns 400.
+        //  • DeepSeek and DeepSeek-style proxies accept `thinking: {type: "enabled"}`.
+        //    `wireModelName` already swaps `deepseek-chat` to `deepseek-reasoner`
+        //    for the stock DeepSeek provider, so the body flag is mostly redundant
+        //    there but a no-op (DeepSeek ignores it on already-thinking models).
+        //  • Other OpenAI-compatible providers vary; default to no extra param.
+        if settings.effectiveThinkingMode {
+            switch settings.modelProvider {
+            case .openAI:
+                body["reasoning_effort"] = "medium"
+            case .deepseek, .openRouter, .custom:
+                body["thinking"] = ["type": "enabled"]
+            default:
+                break
+            }
         }
         var req = URLRequest(url: url); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -160,7 +237,10 @@ enum ModelRequestBuilder {
     /// servers via Anthropic's `mcp_servers` parameter without holding a reference
     /// to the owning `AssistantService`.
     static func buildAnthropicRequest(messages: [[String: Any]], tools: [[String: Any]], settings: BiscuitsSettings, system: String, credential: String, stream: Bool = false, systemContent: [[String: Any]]? = nil, pluginManager: PluginManager? = nil) throws -> URLRequest {
-        guard let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages"), !settings.resolvedBaseURL.isEmpty else {
+        // Trim trailing slashes from the base URL — a user-pasted `https://api.anthropic.com/`
+        // otherwise produces `//v1/messages` which can 404 on proxies / cloudflared tunnels.
+        let baseURL = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !baseURL.isEmpty, let url = URL(string: "\(baseURL)/v1/messages") else {
             throw AssistantServiceError.apiError("No Anthropic API endpoint configured.")
         }
 
@@ -181,27 +261,32 @@ enum ModelRequestBuilder {
             "messages": messages.filter { ($0["role"] as? String) != "system" }, "max_tokens": settings.maxTokensPerMessage]
         if !anthropicTools.isEmpty { body["tools"] = anthropicTools }
         if stream { body["stream"] = true }
+        // (Anthropic extended-thinking toggle intentionally NOT wired here —
+        // see `BiscuitsSettings.supportsThinkingMode`'s doc comment for why.)
 
-        // Include remote MCP servers via Anthropic's mcp_servers parameter
-        if let pm = pluginManager {
-            let remoteServers = pm.connectedRemoteServers()
-            if !remoteServers.isEmpty {
-                body["mcp_servers"] = remoteServers.map { server in
-                    var entry: [String: Any] = ["type": "url", "url": server.url, "name": server.name]
-                    if !server.token.isEmpty { entry["authorization_token"] = server.token }
-                    return entry
-                }
+        // Include remote MCP servers via Anthropic's mcp_servers parameter.
+        // The MCP connector lives behind the `mcp-client-2025-04-04` beta header,
+        // so any request that carries `mcp_servers` must also enable that beta —
+        // otherwise Anthropic 400s with "Unknown parameter".
+        var betaFlags: [String] = ["prompt-caching-2024-07-31"]
+        let remoteServers = pluginManager?.connectedRemoteServers() ?? []
+        if !remoteServers.isEmpty {
+            body["mcp_servers"] = remoteServers.map { server in
+                var entry: [String: Any] = ["type": "url", "url": server.url, "name": server.name]
+                if !server.token.isEmpty { entry["authorization_token"] = server.token }
+                return entry
             }
+            betaFlags.append("mcp-client-2025-04-04")
         }
 
         var req = URLRequest(url: url); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(credential, forHTTPHeaderField: "x-api-key")
+        // Anthropic occasionally rejects API keys with surrounding whitespace
+        // (e.g. when pasted with a trailing newline from a CLI helper). Trim.
+        req.setValue(credential.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        // Opt in to prompt caching. As of late 2024 caching is GA on Claude 3.5
-        // Sonnet/Haiku and the beta header is a no-op there, but explicitly setting
-        // it keeps older API surface compatible and signals intent.
-        req.setValue("prompt-caching-2024-07-31", forHTTPHeaderField: "anthropic-beta")
+        // Multiple beta flags are sent as a single comma-separated value.
+        req.setValue(betaFlags.joined(separator: ","), forHTTPHeaderField: "anthropic-beta")
         req.httpBody = try JSONSerialization.data(withJSONObject: body); req.timeoutInterval = 120
         return req
     }
@@ -209,15 +294,17 @@ enum ModelRequestBuilder {
     static func buildGoogleRequest(messages: [AssistantMessage], tools: [[String: Any]], settings: BiscuitsSettings, system: String, credential: String) throws -> URLRequest {
         // Google Gemini API uses a different endpoint and message format
         let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let model = settings.resolvedModelName
+        // Strip any leading `models/` prefix on the configured model name —
+        // the Gemini list endpoint returns names like `models/gemini-2.5-pro`
+        // and storing that verbatim would produce `…/v1beta/models/models/gemini-…`.
+        let model = stripGeminiModelPrefix(settings.resolvedModelName)
 
-        let url: URL
-        if settings.usesOAuth {
-            // OAuth: use Bearer token, no key in URL
-            url = URL(string: "\(base)/v1beta/models/\(model):generateContent")!
-        } else {
-            // API key: pass as query parameter
-            url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(credential)")!
+        // API key goes in the x-goog-api-key header (set below), not the URL query
+        // string, to prevent the key from leaking into HTTP access logs, proxy
+        // logs, or `Referer` headers on any redirected request.
+        guard !base.isEmpty, !model.isEmpty,
+              let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
+            throw AssistantServiceError.apiError("No Google API endpoint configured.")
         }
 
         let contents = buildGeminiMessages(messages)
@@ -250,6 +337,8 @@ enum ModelRequestBuilder {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if settings.usesOAuth {
             req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body); req.timeoutInterval = 120
         return req
@@ -257,12 +346,11 @@ enum ModelRequestBuilder {
 
     static func buildGoogleStreamRequest(messages: [AssistantMessage], tools: [[String: Any]], settings: BiscuitsSettings, system: String, credential: String) throws -> URLRequest {
         let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let model = settings.resolvedModelName
-        let url: URL
-        if settings.usesOAuth {
-            url = URL(string: "\(base)/v1beta/models/\(model):streamGenerateContent?alt=sse")!
-        } else {
-            url = URL(string: "\(base)/v1beta/models/\(model):streamGenerateContent?alt=sse&key=\(credential)")!
+        // Same `models/` prefix-stripping rationale as `buildGoogleRequest`.
+        let model = stripGeminiModelPrefix(settings.resolvedModelName)
+        guard !base.isEmpty, !model.isEmpty,
+              let url = URL(string: "\(base)/v1beta/models/\(model):streamGenerateContent?alt=sse") else {
+            throw AssistantServiceError.apiError("No Google API endpoint configured.")
         }
         let contents = buildGeminiMessages(messages)
         var body: [String: Any] = ["contents": contents]
@@ -282,16 +370,39 @@ enum ModelRequestBuilder {
         }
         var req = URLRequest(url: url); req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if settings.usesOAuth { req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization") }
+        if settings.usesOAuth {
+            req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body); req.timeoutInterval = 120
         return req
     }
 
     // MARK: - Serialization Helpers
 
+    private static func openAIToolResultMessage(_ result: ToolResultPayload) -> [String: Any] {
+        ["role": "tool", "tool_call_id": result.toolCallID, "content": result.content]
+    }
+
+    private static func syntheticOpenAIToolResultMessage(toolCallID: String) -> [String: Any] {
+        [
+            "role": "tool",
+            "tool_call_id": toolCallID,
+            "content": "Tool result unavailable: the previous tool run was interrupted before Biscuits recorded a response."
+        ]
+    }
+
     /// Serialize tool-call arguments to a JSON string (used by OpenAI message format).
     static func serialize(_ args: [String: ToolValue]) -> String {
         let d = args.mapValues { $0.jsonObject }
         return (try? JSONSerialization.data(withJSONObject: d)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    }
+
+    /// Strip leading `models/` from a Gemini model name. The Gemini list-models
+    /// endpoint returns prefixed names (`models/gemini-2.5-pro`); request paths
+    /// expect bare names (`gemini-2.5-pro`). Idempotent on already-bare names.
+    static func stripGeminiModelPrefix(_ name: String) -> String {
+        name.hasPrefix("models/") ? String(name.dropFirst("models/".count)) : name
     }
 }

@@ -17,6 +17,12 @@ struct TaskProgressView: View {
     @ObservedObject var goalStack: GoalStack
     let onPause: () -> Void
     let onCancel: () -> Void
+    /// Phase 2 (Agent Auto) extra controls: kill / rerun / rollback. All
+    /// optional — when not wired, the buttons collapse out of the header
+    /// so the legacy pause/cancel layout still works.
+    var onKill: (() -> Void)? = nil
+    var onRerun: (() -> Void)? = nil
+    var onRollback: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -75,10 +81,10 @@ struct TaskProgressView: View {
     // MARK: - Header
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 8) {
             Image(systemName: "bolt.fill")
                 .font(.system(size: 11, weight: .bold))
-                .foregroundColor(Color(hex: "#C89B3C"))
+                .foregroundColor(DesignSystem.accent)
             Text("Autonomous Mode")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.primary)
@@ -92,7 +98,37 @@ struct TaskProgressView: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Pause")
+                .help("Pause — finish current step then suspend")
+            }
+
+            if let onKill {
+                Button(action: onKill) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(.red.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+                .help("Kill — force stop immediately")
+            }
+
+            if let onRerun {
+                Button(action: onRerun) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Rerun current task")
+            }
+
+            if let onRollback {
+                Button(action: onRollback) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Rollback — discard the workspace branch this task wrote")
             }
 
             Button(action: onCancel) {
@@ -101,7 +137,7 @@ struct TaskProgressView: View {
                     .foregroundColor(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Cancel")
+            .help("Cancel — graceful stop")
         }
     }
 
@@ -131,10 +167,10 @@ struct TaskProgressView: View {
             HStack(spacing: 4) {
                 Image(systemName: "text.magnifyingglass")
                     .font(.system(size: 10))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 Text("Reviewing results...")
                     .font(.system(size: 10))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
             }
         }
 
@@ -292,7 +328,7 @@ private struct GoalRowView: View {
                         // the existing autonomous-mode accent.
                         if isCursor {
                             Rectangle()
-                                .fill(Color(hex: "#C89B3C"))
+                                .fill(DesignSystem.accent)
                                 .frame(height: 2)
                                 .offset(y: 2)
                         }
@@ -318,7 +354,7 @@ private struct GoalRowView: View {
             if goal.attempts.count > 1 {
                 Text("×\(goal.attempts.count)")
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
             }
             if let last = goal.attempts.last,
                let lesson = last.lessonLearned, !lesson.isEmpty {

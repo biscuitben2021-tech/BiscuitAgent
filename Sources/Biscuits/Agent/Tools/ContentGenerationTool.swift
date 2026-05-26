@@ -130,8 +130,17 @@ final class ContentGenerationTool: AgentToolProvider {
     }
 
     private func generateVariants(prompt: String, params: [String: ToolValue], start: Date) async -> AgentToolOutput {
-        let numVariants = min(params["num_variants"]?.intValue ?? 2, 4)
-        let axis = params["variation_axis"]?.stringValue ?? "angle"
+        // BUG FIX (MEDIUM #10): clamp `num_variants` on BOTH ends. The
+        // previous `min(_, 4)` capped the high end but let `-7` / `0` /
+        // negative values through, which would ask the LLM to "Generate
+        // exactly -7 distinct variants" — wasted tokens and confusing
+        // output. The schema documents 2-4; enforce it. Validate axis
+        // against the same enum the schema advertises so a typo doesn't
+        // get pasted into the system prompt verbatim.
+        let numVariants = max(2, min(params["num_variants"]?.intValue ?? 2, 4))
+        let allowedAxes: Set<String> = ["tone", "angle", "length", "audience"]
+        let rawAxis = params["variation_axis"]?.stringValue ?? "angle"
+        let axis = allowedAxes.contains(rawAxis) ? rawAxis : "angle"
 
         let systemPrompt = """
         You are a content creation assistant. Generate exactly \(numVariants) distinct variants of the requested content.
@@ -196,11 +205,20 @@ final class ContentGenerationTool: AgentToolProvider {
             throw AssistantServiceError.noModelConfigured
         }
 
-        // Build a simple completion request using the configured provider
+        // Resolve credential — mirrors AssistantService.resolveAuthCredential:
+        // OAuth users have no apiKey; local providers (Ollama, LM Studio) need none.
         let credential = settings.apiKey.trimmedBiscuitsValue
-        guard !credential.isEmpty else {
-            throw AssistantServiceError.noModelConfigured
+        if credential.isEmpty && !settings.modelProvider.isLocal {
+            // Check Keychain fallback before giving up
+            let keychainKey = CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue) ?? ""
+            if keychainKey.trimmedBiscuitsValue.isEmpty && !settings.modelProvider.supportsOAuth {
+                throw AssistantServiceError.noModelConfigured
+            }
         }
+        // For local providers an empty credential is expected — proceed without auth.
+        let resolvedCredential = credential.isEmpty
+            ? (CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue)?.trimmedBiscuitsValue ?? "")
+            : credential
 
         let messages: [[String: Any]] = [
             ["role": "user", "content": user]
@@ -208,14 +226,22 @@ final class ContentGenerationTool: AgentToolProvider {
 
         let request: URLRequest
         if settings.modelProvider.usesAnthropicAPI {
-            request = try buildAnthropicRequest(messages: messages, system: system, settings: settings, credential: credential)
+            request = try buildAnthropicRequest(messages: messages, system: system, settings: settings, credential: resolvedCredential)
+        } else if settings.modelProvider.usesGoogleAPI {
+            request = try buildGoogleRequest(system: system, user: user, settings: settings, credential: resolvedCredential)
         } else {
-            request = try buildOpenAIRequest(messages: messages, system: system, settings: settings, credential: credential)
+            request = try buildOpenAIRequest(messages: messages, system: system, settings: settings, credential: resolvedCredential)
         }
 
         let data: Data
         if let gw = gateway {
-            (data, _) = try await gw.execute(service: "llm", request: request)
+            let (d, resp) = try await gw.execute(service: "llm", request: request)
+            // Gateway does not throw on >=400; check status manually.
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                let errorBody = String(data: d, encoding: .utf8) ?? ""
+                throw AssistantServiceError.apiError("LLM call failed (HTTP \(http.statusCode)): \(String(errorBody.prefix(200)))")
+            }
+            data = d
         } else {
             let (d, resp) = try await session.data(for: request)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -227,8 +253,37 @@ final class ContentGenerationTool: AgentToolProvider {
         return try extractTextFromResponse(data, settings: settings)
     }
 
+    private func buildGoogleRequest(system: String, user: String, settings: BiscuitsSettings, credential: String) throws -> URLRequest {
+        let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let model = settings.resolvedModelName
+        guard !base.isEmpty, let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
+            throw AssistantServiceError.apiError("No Google API endpoint configured.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !credential.isEmpty {
+            request.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
+        }
+        request.timeoutInterval = 120
+        let body: [String: Any] = [
+            "systemInstruction": ["parts": [["text": system]]],
+            "contents": [["role": "user", "parts": [["text": user]]]],
+            "generationConfig": ["maxOutputTokens": 4096]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     private func buildAnthropicRequest(messages: [[String: Any]], system: String, settings: BiscuitsSettings, credential: String) throws -> URLRequest {
-        let url = URL(string: "\(settings.resolvedBaseURL)/v1/messages")!
+        // BUG FIX: previously `URL(string: ...)!`. `resolvedBaseURL` is a
+        // user-supplied setting; a garbage value crashes the entire process.
+        // Throw a clean error instead.
+        let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty,
+              let url = URL(string: "\(base)/v1/messages") else {
+            throw AssistantServiceError.apiError("No Anthropic API endpoint configured.")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(credential, forHTTPHeaderField: "x-api-key")
@@ -247,7 +302,12 @@ final class ContentGenerationTool: AgentToolProvider {
 
     private func buildOpenAIRequest(messages: [[String: Any]], system: String, settings: BiscuitsSettings, credential: String) throws -> URLRequest {
         let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let url = URL(string: "\(base)/v1/chat/completions")!
+        // BUG FIX: previously `URL(string: ...)!`. Bad user-supplied base URL
+        // (e.g. empty or "not a url") would crash the entire process.
+        guard !base.isEmpty,
+              let url = URL(string: "\(base)/v1/chat/completions") else {
+            throw AssistantServiceError.apiError("No OpenAI API endpoint configured.")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
@@ -272,6 +332,14 @@ final class ContentGenerationTool: AgentToolProvider {
             // Anthropic: content[0].text
             if let content = json?["content"] as? [[String: Any]],
                let text = content.first?["text"] as? String {
+                return text
+            }
+        } else if settings.modelProvider.usesGoogleAPI {
+            // Google Gemini: candidates[0].content.parts[0].text
+            if let candidates = json?["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]],
+               let text = parts.first?["text"] as? String {
                 return text
             }
         } else {

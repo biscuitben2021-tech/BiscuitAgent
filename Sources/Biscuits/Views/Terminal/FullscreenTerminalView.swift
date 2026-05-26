@@ -13,6 +13,17 @@ struct FullscreenTerminalView: View {
     @State private var searchText = ""
     @FocusState private var isInputFocused: Bool
 
+    // BUG FIX: cap visible rows to avoid TextKit stall (anti-pattern #5).
+    private let maxVisibleLines = 2_000
+    // BUG FIX: cap per-line text to avoid measuring megabyte-strings inline.
+    private let maxLineChars = 4_096
+    // BUG FIX: shared DateFormatter — allocating per-row at 60 FPS thrashes.
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
@@ -103,7 +114,9 @@ struct FullscreenTerminalView: View {
                                 .foregroundColor(.gray.opacity(0.4))
                                 .frame(width: 70, alignment: .leading)
 
-                            Text(line.text)
+                            // BUG FIX: cap per-line render to avoid TextKit stall
+                            // on a single huge line (e.g. cat of large file).
+                            Text(cappedLineText(line.text))
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundColor(colorForKind(line.kind))
                                 .textSelection(.enabled)
@@ -117,7 +130,10 @@ struct FullscreenTerminalView: View {
             }
             .background(Color.black)
             .onChange(of: terminalApp.outputLines.count) { _ in
-                if let last = terminalApp.outputLines.last {
+                // BUG FIX: scroll target must be in the rendered set. When the
+                // user is searching, the last raw output line may be filtered
+                // out and `scrollTo` becomes a no-op against a stale ID.
+                if let last = filteredLines.last {
                     withAnimation(.easeOut(duration: 0.1)) {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -128,10 +144,10 @@ struct FullscreenTerminalView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Biscuits Linux Terminal (Fullscreen)")
+            Text("Biscuits AgentOS Terminal (Fullscreen)")
                 .foregroundColor(.green.opacity(0.7))
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
-            Text("Full Linux shell. Type commands below or let the AI agent work.")
+            Text("Sandboxed zsh — typing here shares the same session as the agent.")
                 .foregroundColor(.gray.opacity(0.6))
                 .font(.system(size: 12, design: .monospaced))
             Text("Press Esc to exit fullscreen.")
@@ -225,21 +241,56 @@ struct FullscreenTerminalView: View {
         let cmd = commandInput.trimmingCharacters(in: .whitespaces)
         guard !cmd.isEmpty else { return }
         commandInput = ""
+        terminalApp.addToHistory(cmd)
         terminalApp.appendOutput("$ \(cmd)", kind: .input)
+
+        // Same defense-in-depth gate the MCP `terminal_run` path applies.
+        if let blockedReason = VMTerminalApp.validateCommand(cmd) {
+            terminalApp.appendOutput("Command blocked: \(blockedReason)", kind: .error)
+            return
+        }
+
         Task {
-            let result = await terminalApp.bridge.exec(cmd, timeout: 30)
+            // Route through `interactiveExec` so this fullscreen surface
+            // shares the same `AgentOSShellSession` as both the windowed
+            // terminal AND the MCP `terminal_run` tool. Without this,
+            // `cd` and `export` typed here are lost between commands.
+            let result = await terminalApp.bridge.interactiveExec(cmd, timeout: 30)
             if !result.stdout.isEmpty {
                 terminalApp.appendOutput(result.stdout, kind: result.exitCode == 0 ? .output : .error)
+            } else if result.exitCode != 0 {
+                // BUG FIX: silent non-zero exits left the pane blank for the
+                // user. Surface a one-liner so the failure is visible.
+                terminalApp.appendOutput("[exit \(result.exitCode)]", kind: .error)
+            }
+            if !result.workingDirectory.isEmpty {
+                terminalApp.workingDirectory = result.workingDirectory
             }
         }
     }
 
     private var filteredLines: [VMTerminalApp.TerminalLine] {
-        guard isSearching, !searchText.isEmpty else {
-            return terminalApp.outputLines
+        // BUG FIX: only render the most recent `maxVisibleLines` to avoid
+        // a giant scrollback bringing TextKit to a crawl (anti-pattern #5).
+        // Older lines remain in `terminalApp.outputLines` for export/search.
+        let base: [VMTerminalApp.TerminalLine]
+        if isSearching, !searchText.isEmpty {
+            let query = searchText.lowercased()
+            base = terminalApp.outputLines.filter { $0.text.lowercased().contains(query) }
+        } else {
+            base = terminalApp.outputLines
         }
-        let query = searchText.lowercased()
-        return terminalApp.outputLines.filter { $0.text.lowercased().contains(query) }
+        if base.count > maxVisibleLines {
+            return Array(base.suffix(maxVisibleLines))
+        }
+        return base
+    }
+
+    /// BUG FIX: clamp the rendered substring so a single very long line
+    /// (e.g. minified JSON dump) does not block layout.
+    private func cappedLineText(_ text: String) -> String {
+        if text.count <= maxLineChars { return text }
+        return String(text.prefix(maxLineChars)) + " … [truncated]"
     }
 
     private func colorForKind(_ kind: VMTerminalApp.TerminalLine.Kind) -> Color {
@@ -252,15 +303,16 @@ struct FullscreenTerminalView: View {
     }
 
     private func timeString(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
-        return f.string(from: date)
+        // BUG FIX: use the cached formatter — instantiating one per row at
+        // streaming rate burns ~20% main thread (DateFormatter is heavy).
+        return Self.timeFormatter.string(from: date)
     }
 
     private func abbreviatedPath(_ path: String) -> String {
-        if path.hasPrefix("/root") {
-            return "~" + path.dropFirst(5)
-        }
+        // BUG FIX: original `hasPrefix("/root")` matched "/rootless" and
+        // produced "~less" — require a path-component boundary after /root.
+        if path == "/root" { return "~" }
+        if path.hasPrefix("/root/") { return "~" + path.dropFirst(5) }
         return path
     }
 }

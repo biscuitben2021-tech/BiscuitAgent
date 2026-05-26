@@ -12,11 +12,15 @@ final class EditSnapshotCapture: ObservableObject {
     /// parent. Every snapshot recorded while a fork is active inherits the
     /// tag, so reverts can be scoped to a single branch.
     @Published var currentBranch: String?
+    /// Active chat conversation. This is set for both root conversations and
+    /// forks so the chat surface can show a precise per-chat change timeline.
+    @Published var currentConversationID: String?
 
     init(store: EditSnapshotStore, bridge: LinuxBridge) {
         self.store = store
         self.bridge = bridge
         self.currentBranch = nil
+        self.currentConversationID = nil
     }
 
     /// Read the current content of a file on the Linux filesystem. Returns nil if the file doesn't exist.
@@ -47,7 +51,7 @@ final class EditSnapshotCapture: ObservableObject {
             contentBefore: contentBefore,
             contentAfter: contentAfter,
             metadata: metadata,
-            conversationID: conversationID,
+            conversationID: conversationID ?? currentConversationID,
             sequenceNum: seq,
             branch: branch ?? currentBranch
         )

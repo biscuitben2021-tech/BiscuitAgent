@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleIconFile</key>
+    <string>Biscuits</string>
     <key>CFBundleExecutable</key>
     <string>Biscuits</string>
     <key>CFBundleIdentifier</key>
@@ -13,9 +15,11 @@
     <key>CFBundleDisplayName</key>
     <string>Biscuits</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>2.0</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026. All rights reserved.</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -47,5 +51,26 @@
     </array>
     <key>NSAppleEventsUsageDescription</key>
     <string>Biscuits uses AppleScript to automate apps on your Mac when you grant permission.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Biscuits needs access to your Downloads folder to read and write files from the agent's workspace. Without this, macOS will prompt you every time the app reads a file in Downloads.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Biscuits needs access to your Documents folder for workspace files, agent-saved documents, and the auto-organize feature.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Biscuits may save agent-generated files to your Desktop when you ask it to.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Biscuits accesses removable volumes when your workspace is on an external drive.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Biscuits accesses network volumes when your workspace is on a mounted network share.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.biscuits.app.oauth</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>biscuits-app</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

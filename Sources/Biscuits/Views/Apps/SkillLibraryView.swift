@@ -96,11 +96,18 @@ struct SkillLibraryView: View {
                         ForEach(groupedSkills, id: \.0) { category, categorySkills in
                             Section {
                                 ForEach(categorySkills, id: \.id) { skill in
+                                    // BUG FIX: previously fell back to
+                                    // `UUID()` (a freshly allocated UUID each
+                                    // re-render) when skill.id wasn't a valid
+                                    // UUID string. That broke metric lookup
+                                    // AND broke SwiftUI view identity for the
+                                    // card. Now pass nil so the card just
+                                    // skips the health badge instead.
                                     SkillCardView(
                                         skill: skill,
-                                        healthMetric: healthMonitor.metricsFor(
-                                            skillID: UUID(uuidString: skill.id) ?? UUID()
-                                        ),
+                                        healthMetric: UUID(uuidString: skill.id).flatMap {
+                                            healthMonitor.metricsFor(skillID: $0)
+                                        },
                                         isExpanded: selectedSkillID == skill.id,
                                         skillBody: selectedSkillID == skill.id ? expandedSkillBody : nil,
                                         versions: selectedSkillID == skill.id ? expandedSkillVersions : [],
@@ -226,8 +233,14 @@ private struct SkillCardView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     // Keywords
                     if !skill.keywords.isEmpty {
+                        // BUG FIX (ForEach non-unique IDs): keywords array
+                        // may contain duplicates (LLM-authored manifest +
+                        // human edits), and `id: \.self` requires uniqueness
+                        // or SwiftUI silently mis-identifies rows. Index by
+                        // (offset, value) instead.
+                        let firstFive = Array(skill.keywords.prefix(5).enumerated())
                         HStack {
-                            ForEach(skill.keywords.prefix(5), id: \.self) { keyword in
+                            ForEach(firstFive, id: \.offset) { _, keyword in
                                 Text(keyword)
                                     .font(.caption2)
                                     .padding(.horizontal, 6)
@@ -268,11 +281,20 @@ private struct SkillCardView: View {
                         }
                     }
 
-                    // SKILL.md body
+                    // SKILL.md body — capped per the project guardrails anti-pattern #5.
+                    // An LLM-authored SKILL.md can be tens of KB; even
+                    // inside a `.frame(maxHeight: 200)` ScrollView the
+                    // Text view measures the full intrinsic size, stalling
+                    // TextKit on large bodies.
                     if let bodyContent = skillBody {
+                        let cap = 32_768
+                        let rendered: String = bodyContent.count <= cap
+                            ? bodyContent
+                            : String(bodyContent.prefix(cap)) +
+                              "\n\n[Truncated — open Skills/ on disk for full content]"
                         GroupBox("SKILL.md") {
                             ScrollView {
-                                Text(bodyContent)
+                                Text(rendered)
                                     .font(.system(.caption, design: .monospaced))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)

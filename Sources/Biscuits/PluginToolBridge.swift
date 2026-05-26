@@ -25,6 +25,14 @@ final class PluginToolBridge: VMAppToolProvider {
         self.tools = newTools
     }
 
+    func mcpTools() -> [MCPToolDef] {
+        tools
+    }
+
+    func mcpTool(named name: String) -> MCPToolDef? {
+        tools.first { $0.name == name }
+    }
+
     func toolDefinitions(format: ToolDefinitionFormat) -> [[String: Any]] {
         tools.map { tool in
             let schema = tool.inputSchema ?? MCPToolHelper.schema(properties: [:], required: [])
@@ -63,7 +71,55 @@ final class PluginToolBridge: VMAppToolProvider {
     }
 
     func isReadOnly(_ toolName: String) -> Bool {
-        // Conservative: treat all plugin tools as non-read-only (require approval)
-        false
+        // Detect read-only intent from the raw MCP suffix (after `mcp__<id>__`).
+        // The pattern-based matrix rules (`mcp__*__*_read`, `_list`, `_get`,
+        // `_search`, `_view`) already collapse these to `.auto`; this method
+        // is the SECOND-LINE check used by `AssistantToolRouter` to escalate
+        // `.auto` back to `.confirm` when the suffix screams "mutation"
+        // (`_send`, `_delete`, `_write`, `_create`, `_update`, `_post`, …).
+        //
+        // When the suffix is ambiguous (no recognised read OR write verb),
+        // we fall through to `false` — i.e. "not provably read-only" — so
+        // freedom-mode collapse can't downgrade an unknown-shape tool to
+        // `.auto` without the router re-escalating it.
+        let raw = Self.rawToolName(toolName, appID: appID)
+        return Self.isReadOnlySuffix(raw)
+    }
+
+    /// Plugins author tool names — Biscuits can't trust them blindly. But
+    /// `_send` / `_delete` / `_write` / `_create` / `_update` / `_destroy`
+    /// suffixes are the de-facto MCP convention for mutating actions, and
+    /// `_read` / `_get` / `_list` / `_search` / `_view` / `_describe` /
+    /// `_fetch` are the convention for read-only ones.
+    ///
+    /// We unconditionally opt into the router's second-line escalation: any
+    /// `mcp__*` tool whose suffix isn't a known read verb gets re-escalated
+    /// from `.auto` back to `.confirm`. This is load-bearing under
+    /// `agentWorkspaceFreedomMode` (default `true`), which collapses every
+    /// `mcp__*` tool to `.auto` via `isWorkspaceScopedTool`. Without this
+    /// opt-in, every `mcp__github__create_issue` / `mcp__slack__send_message`
+    /// / `mcp__stripe__create_charge` would auto-execute after install.
+    /// The matrix's `mcp__*__*_read` etc. patterns still pin reads at `.auto`
+    /// because `isReadOnly` returns `true` for those suffixes — escalation
+    /// won't fire.
+    func reportsAuthoritativeMutationStatus(for toolName: String) -> Bool {
+        true
+    }
+
+    private static func rawToolName(_ prefixed: String, appID: String) -> String {
+        let prefix = "mcp__\(appID)__"
+        if prefixed.hasPrefix(prefix) { return String(prefixed.dropFirst(prefix.count)) }
+        return prefixed
+    }
+
+    private static func isReadOnlySuffix(_ name: String) -> Bool {
+        let n = name.lowercased()
+        let readVerbs = ["read", "get", "list", "search", "view", "describe", "fetch", "inspect", "show", "status", "count", "summary", "info", "lookup", "query", "resolve", "diff", "ping", "health"]
+        for v in readVerbs {
+            if n == v { return true }
+            if n.hasSuffix("_\(v)") { return true }
+            if n.hasPrefix("\(v)_") { return true }
+        }
+        return false
     }
 }

@@ -1,0 +1,20 @@
+{
+  "name": "sre-observability-mcp",
+  "version": "1.0.0",
+  "description": "SRE / observability MCP: Prometheus + Loki queries, SLO math (error budget, burn-rate, multi-window alerts), Grafana dashboard/alert introspection, alert correlation, golden-signal snapshots.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "sre-observability-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "license": "MIT"
+}

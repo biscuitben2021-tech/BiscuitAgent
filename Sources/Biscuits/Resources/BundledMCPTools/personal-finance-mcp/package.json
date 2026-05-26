@@ -1,0 +1,21 @@
+{
+  "name": "personal-finance-mcp",
+  "version": "1.0.0",
+  "description": "Ingest bank/credit CSV exports, categorize transactions, detect recurring charges and forgotten subscriptions, track budgets, and produce monthly cash-flow summaries — all local, no cloud, no Plaid.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "personal-finance-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "better-sqlite3": "^11.3.0"
+  },
+  "license": "MIT"
+}

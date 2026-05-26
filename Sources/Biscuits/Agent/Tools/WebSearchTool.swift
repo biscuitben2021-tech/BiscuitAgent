@@ -68,7 +68,7 @@ final class WebSearchTool: AgentToolProvider {
         return [
             MCPToolHelper.tool(
                 name: "web_search",
-                description: "Search the web for information. Returns titles, URLs, and snippets. Works out of the box with DuckDuckGo. Use short specific queries.",
+                description: "Search the web for current information beyond the model's training cutoff. Returns titles, URLs, and snippets via DuckDuckGo (works out of the box; no API key needed). Use ONLY for: search-engine queries to find articles, current events, or documentation URLs you don't already know. Do NOT use for: shell commands (use `terminal_run`), checking installed tool versions like `chromium --version` (use `terminal_run`), or opening a specific known URL (use `browser_fetch`). The `query` parameter is your search query and is REQUIRED — pass a short, specific search phrase, not a shell command.",
                 schema: schema,
                 format: format
             )
@@ -107,7 +107,9 @@ final class WebSearchTool: AgentToolProvider {
         let searchType = input.parameters["search_type"]?.stringValue ?? "web"
 
         do {
-            let results = try await performSearch(query: query, maxResults: min(maxResults, 10), searchType: searchType)
+            // BUG FIX: clamp lower bound too — Collection.prefix(_:) traps on
+            // negative values, so a negative max_results from the LLM crashes.
+            let results = try await performSearch(query: query, maxResults: max(1, min(maxResults, 10)), searchType: searchType)
 
             if results.isEmpty {
                 return .success(
@@ -166,10 +168,17 @@ final class WebSearchTool: AgentToolProvider {
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
 
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        // BUG FIX: .urlQueryAllowed allows `&`, `=`, `+` which are separators
+        // in application/x-www-form-urlencoded bodies. Use a restrictive set
+        // so these characters are percent-encoded.
+        var formSafe = CharacterSet.alphanumerics
+        formSafe.insert(charactersIn: "-._~")
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: formSafe) ?? query
         request.httpBody = "q=\(encoded)".data(using: .utf8)
         request.timeoutInterval = 15
 
+        // SSRF: hardcoded host (html.duckduckgo.com); LLM controls only the
+        // `q` query param. See audit table in SSRFGuardedFetcher.swift.
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse, (200..<300).contains(httpResponse.statusCode) else {
             throw AssistantServiceError.apiError("DuckDuckGo returned HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
@@ -201,10 +210,19 @@ final class WebSearchTool: AgentToolProvider {
                 resultURL = String(linkStr[hrefMatch])
             }
 
-            // Resolve DuckDuckGo redirect URLs
+            // Resolve DuckDuckGo redirect URLs. Validate the extracted target
+            // is http(s) — otherwise a malicious result could smuggle a
+            // javascript:, data:, or file: URL through as an agent-visible
+            // "source" link.
             if resultURL.contains("uddg="), let comps = URLComponents(string: resultURL),
                let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value {
-                resultURL = uddg
+                let lowered = uddg.lowercased()
+                if lowered.hasPrefix("http://") || lowered.hasPrefix("https://") {
+                    resultURL = uddg
+                } else {
+                    // Skip this result entirely — unsafe scheme.
+                    continue
+                }
             }
 
             // Get title (strip HTML tags)
@@ -245,18 +263,63 @@ final class WebSearchTool: AgentToolProvider {
     }
 
     /// Decode common HTML entities for search results.
+    ///
+    /// Handles the fixed named entities plus numeric entities of the form
+    /// `&#NNN;` (decimal) and `&#xHH;` (hex). Pages (especially non-English
+    /// result snippets) frequently encode apostrophes, quotes, dashes, and
+    /// accented letters as numeric entities, and leaving them raw produces
+    /// garbled snippets in the agent transcript.
     private static func decodeBasicEntities(_ text: String) -> String {
         var s = text
-        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        // Numeric entities first so we don't accidentally re-decode an `&amp;#34;`
+        // chain incorrectly. We still handle ampersand last to preserve literals.
+        s = decodeNumericEntities(s)
         s = s.replacingOccurrences(of: "&lt;", with: "<")
         s = s.replacingOccurrences(of: "&gt;", with: ">")
         s = s.replacingOccurrences(of: "&quot;", with: "\"")
-        s = s.replacingOccurrences(of: "&#39;", with: "'")
         s = s.replacingOccurrences(of: "&apos;", with: "'")
         s = s.replacingOccurrences(of: "&nbsp;", with: " ")
-        s = s.replacingOccurrences(of: "&#x27;", with: "'")
-        s = s.replacingOccurrences(of: "&#x2F;", with: "/")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
         return s
+    }
+
+    /// Replace `&#NNN;` and `&#xHH;` numeric entities with their UTF-8 characters.
+    /// Invalid or out-of-range codepoints are left untouched rather than thrown,
+    /// so a malformed entity doesn't poison the rest of the snippet.
+    private static func decodeNumericEntities(_ text: String) -> String {
+        guard text.contains("&#") else { return text }
+        // &#   (decimal) | &#x (hex). Cap digits to avoid catastrophic input.
+        let pattern = "&#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var cursor = 0
+        for m in matches {
+            if m.range.location > cursor {
+                result.append(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)))
+            }
+            let inner = ns.substring(with: m.range(at: 1))
+            let scalarValue: UInt32?
+            if inner.hasPrefix("x") || inner.hasPrefix("X") {
+                scalarValue = UInt32(inner.dropFirst(), radix: 16)
+            } else {
+                scalarValue = UInt32(inner, radix: 10)
+            }
+            if let v = scalarValue, let scalar = Unicode.Scalar(v) {
+                result.append(Character(scalar))
+            } else {
+                // Leave malformed entity as-is.
+                result.append(ns.substring(with: m.range))
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            result.append(ns.substring(with: NSRange(location: cursor, length: ns.length - cursor)))
+        }
+        return result
     }
 
     // MARK: Brave Search
@@ -356,9 +419,17 @@ final class WebSearchTool: AgentToolProvider {
 
     private func executeRequest(_ request: URLRequest, service: String) async throws -> (Data, HTTPURLResponse) {
         if let gateway {
-            return try await gateway.execute(service: service, request: request, idempotent: true)
+            // BUG FIX: POST requests (Tavily, Serper) must not be cached as
+            // idempotent — the gateway cache key is URL-only, so all POST
+            // requests to the same endpoint return the first cached result
+            // regardless of the query in the body.
+            let isIdempotent = request.httpMethod == "GET"
+            return try await gateway.execute(service: service, request: request, idempotent: isIdempotent)
         }
         // Fallback to direct execution if no gateway
+        // SSRF: hardcoded host (Brave / Tavily / Serper). LLM controls query
+        // params + body, not the resolved hostname. See audit table in
+        // SSRFGuardedFetcher.swift.
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AssistantServiceError.networkError("Non-HTTP response")

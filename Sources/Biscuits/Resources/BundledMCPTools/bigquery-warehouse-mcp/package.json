@@ -1,0 +1,20 @@
+{
+  "name": "bigquery-warehouse-mcp",
+  "version": "1.0.0",
+  "description": "Production Google BigQuery MCP — datasets, tables, queries, jobs, scheduled queries, table snapshots, with confirm-gated mutations and a dry-run-first SQL safety design.",
+  "main": "src/index.js",
+  "type": "module",
+  "bin": {
+    "bigquery-warehouse-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

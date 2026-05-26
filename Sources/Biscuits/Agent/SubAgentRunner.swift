@@ -147,9 +147,18 @@ final class SubAgentRunner {
             }
             dispatchedPerParent[pid] = count + 1
             // Bound the dict so a long session doesn't leak entries.
+            // BUG FIX (LOW-2): Swift Dictionary iteration order is
+            // unspecified, so `keys.prefix(...)` may return the newest
+            // entries (which we want to keep), not the oldest. The cap is
+            // per-parent-message-ID and old IDs never get re-dispatched, so
+            // the consequence of evicting "random" entries is only that the
+            // per-parent counter resets early (worst case: a parent that
+            // dispatches > 64 unique sub-agent calls could exceed its
+            // per-turn limit). For now, accept the imprecise eviction but
+            // remove the misleading "oldest" label.
             if dispatchedPerParent.count > 64 {
-                let oldest = dispatchedPerParent.keys.prefix(dispatchedPerParent.count - 32)
-                for k in oldest { dispatchedPerParent.removeValue(forKey: k) }
+                let evicted = dispatchedPerParent.keys.prefix(dispatchedPerParent.count - 32)
+                for k in evicted { dispatchedPerParent.removeValue(forKey: k) }
             }
         }
         if inflight >= Self.maxConcurrentSubAgents {
@@ -221,9 +230,44 @@ final class SubAgentRunner {
         svc.maxTokensPerConversation = 60_000
 
         // ── Drive the inner loop on a fresh, history-free conversation ────
+        // BUG FIX (sub-agent privilege escalation): the sub-agent's prompt
+        // is constructed from the parent's tool result, NOT from the user's
+        // chat box. Calling `svc.send(userText: prompt, ...)` without an
+        // explicit provenance defaults to `.userChat`, which would let a
+        // sub-agent spawned from a web-fetch- or file-read-driven turn
+        // reach `credentials_*` tools — bypassing the credentials gate the
+        // parent's `currentTurnProvenance` was supposed to enforce. Inherit
+        // the parent router's provenance so the gate applies transitively.
         var localConversation = Conversation(messages: [])
+        let inheritedProvenance: InputProvenance = parentRouter.currentTurnProvenance.canAuthorizeCredentialsAccess
+            ? .toolResult
+            : parentRouter.currentTurnProvenance
+        // BUG FIX (draft audit): suppress the Draft Mode / Plan Mode prompt
+        // hints for the sub-agent. The hints are a process-wide static set
+        // by `ChatViewModel.send` for the parent turn, but the sub-agent's
+        // own router was constructed independently and has no
+        // `draftCoordinator` — its mutating tool calls will fire for real,
+        // NOT get queued. Leaving "Draft Mode is ON" in the system prompt
+        // would tell the sub-agent's model to expect `[DRAFTED — awaiting
+        // user approval]` placeholders and behave as if its real side
+        // effects hadn't happened. Restore the parent's hint values in the
+        // defer so the next outer-loop iteration of the parent sees them
+        // again (the parent's send won't have ended yet — the sub-agent
+        // runs synchronously inside a tool dispatch).
+        let priorDraftHint = SystemPromptBuilder.draftModeHintIsEnabled
+        let priorPlanHint = SystemPromptBuilder.planModeHintIsEnabled
+        SystemPromptBuilder.setDraftModeHint(false)
+        SystemPromptBuilder.setPlanModeHint(false)
+        defer {
+            SystemPromptBuilder.setDraftModeHint(priorDraftHint)
+            SystemPromptBuilder.setPlanModeHint(priorPlanHint)
+        }
         do {
-            try await svc.send(userText: prompt, conversation: &localConversation)
+            try await svc.send(
+                userText: prompt,
+                conversation: &localConversation,
+                provenance: inheritedProvenance
+            )
         } catch {
             throw SubAgentError.sendFailed(error.localizedDescription)
         }

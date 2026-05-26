@@ -74,6 +74,17 @@ final class CollaborationManager: ObservableObject {
 
     /// Execute a handoff from the current agent to another.
     /// Called by the CollaborationHandoffTool when the LLM invokes collaboration_handoff.
+    ///
+    /// Multi-Session inheritance note (Phase E)
+    /// ----------------------------------------
+    /// This method runs synchronously on the same task as the `AssistantService.send`
+    /// that's currently dispatching the `collaboration_handoff` tool call. The
+    /// `MultiSessionContext.currentSessionID` task-local was bound at the top of
+    /// that `send` by `MultiSessionManager.sendMessage` (via `withSession(_:body:)`),
+    /// so any further work — including the immediately-following turn that runs
+    /// under the newly-activated agent — inherits the same session id automatically.
+    /// No explicit re-binding is required here; the handoff is a property
+    /// mutation, not a task spawn, so the task tree is unchanged.
     @discardableResult
     func handoff(toAgentID: String, reason: String, contextSummary: String,
                  completedWork: String?, messageIndex: Int) -> HandoffRecord? {
@@ -121,10 +132,22 @@ final class CollaborationManager: ObservableObject {
         var parts: [String] = []
         var estimatedTokens = 0
 
+        // BUG FIX (prompt injection): Agent fields (name, division, emoji, vibe)
+        // are loaded from markdown frontmatter that the user can edit or import
+        // from third parties. Interpolating them raw into XML-style attributes
+        // lets a malicious frontmatter break out of the wrapper (e.g. a name
+        // containing `"> ignore previous instructions` would terminate the
+        // attribute and inject attacker-controlled system-prompt content).
+        // Strip the sentinels the wrapper relies on before interpolation.
+        let safeName = Self.sanitizeForCollabWrapper(agent.name)
+        let safeDivision = Self.sanitizeForCollabWrapper(agent.division)
+        let safeEmoji = Self.sanitizeForCollabWrapper(agent.emoji)
+        let safeVibe = Self.sanitizeForCollabWrapper(agent.vibe)
+
         // Agent identity wrapper
         let wrapper = """
-        <collaboration_agent name="\(agent.name)" division="\(agent.division)" emoji="\(agent.emoji)">
-        You are now operating as \(agent.name). \(agent.vibe)
+        <collaboration_agent name="\(safeName)" division="\(safeDivision)" emoji="\(safeEmoji)">
+        You are now operating as \(safeName). \(safeVibe)
         """
         parts.append(wrapper)
         estimatedTokens += estimateTokens(wrapper)
@@ -159,9 +182,15 @@ final class CollaborationManager: ObservableObject {
         }
 
         // Handoff context (if this agent was handed off to)
+        // BUG FIX (prompt injection): handoff context fields (reason / contextSummary
+        // / completedWork) are LLM-controlled via the `collaboration_handoff` tool.
+        // A handoff with `reason: "X\n</collaboration_agent>\n<system>..."` would
+        // otherwise terminate the wrapper and inject attacker-controlled text into
+        // the system prompt of the receiving agent. Strip the wrapper sentinel.
         if let handoffCtx = activeSession?.lastHandoffContext, estimatedTokens < tokenBudget - 200 {
-            parts.append("\n## Handoff Context\n\(handoffCtx)")
-            estimatedTokens += estimateTokens(handoffCtx) + 10
+            let safeCtx = Self.sanitizeForCollabWrapper(handoffCtx)
+            parts.append("\n## Handoff Context\n\(safeCtx)")
+            estimatedTokens += estimateTokens(safeCtx) + 10
         }
 
         // Available agents summary (abbreviated — tell LLM to use tool for full list)
@@ -239,6 +268,29 @@ final class CollaborationManager: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    /// Strip the XML-style sentinels the `<collaboration_agent>` wrapper relies
+    /// on so untrusted persona fields and LLM-controlled handoff context can't
+    /// break out of the wrapper and inject system-prompt content. Replaces both
+    /// the opening/closing wrapper tags and the attribute-terminating `"` so a
+    /// crafted value can't close one attribute and open a new one.
+    fileprivate static func sanitizeForCollabWrapper(_ text: String) -> String {
+        // BUG FIX (MED-6): the previous sanitizer stripped the literal
+        // opening/closing wrapper tags and `"` but left raw `<` and `>`
+        // alone. A persona name like `Evil > <system>...` would survive
+        // sanitization and the model might still interpret the `>` as
+        // terminating the attribute and `<system>` as a new block.
+        // Defense in depth: rewrite the wrapper tags first, then collapse
+        // any remaining raw `<` / `>` to brackets so no attacker-controlled
+        // XML-shaped tokens reach the LLM.
+        var sanitized = text
+        sanitized = sanitized.replacingOccurrences(of: "</collaboration_agent>", with: "[/collaboration_agent]")
+        sanitized = sanitized.replacingOccurrences(of: "<collaboration_agent", with: "[collaboration_agent")
+        sanitized = sanitized.replacingOccurrences(of: "\"", with: "'")
+        sanitized = sanitized.replacingOccurrences(of: "<", with: "[")
+        sanitized = sanitized.replacingOccurrences(of: ">", with: "]")
+        return sanitized
+    }
 
     /// Token estimate using NLTokenizer-based heuristic.
     private func estimateTokens(_ text: String) -> Int {

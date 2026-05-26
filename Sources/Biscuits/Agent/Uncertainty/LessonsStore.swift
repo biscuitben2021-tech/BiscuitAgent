@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Lessons Store
 //
@@ -199,11 +202,24 @@ actor LessonsStore {
 
     private func appendToFile(_ url: URL, block: String) {
         let data = block.data(using: .utf8) ?? Data()
-        if FileManager.default.fileExists(atPath: url.path) {
-            if let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
+        let path = url.path
+        // HIGH fix (deep-bug-hunt): use O_NOFOLLOW on all open calls to
+        // prevent a symlink planted by the agent from redirecting writes
+        // outside the workspace. Previously used FileHandle + path-based
+        // setAttributes, both of which follow symlinks. Now mirrors the
+        // O_NOFOLLOW discipline from AgentOSFilesystem.
+        if FileManager.default.fileExists(atPath: path) {
+            let fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else {
+                BiscuitsLog.storage.error("LessonsStore: appendToFile open failed (errno \(errno)) for \(url.lastPathComponent)")
+                return
+            }
+            defer { close(fd) }
+            // Tighten perms on the open fd (not path-based, so no symlink follow).
+            fchmod(fd, 0o600)
+            data.withUnsafeBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                _ = write(fd, base, buf.count)
             }
         } else {
             // Seed the file with a small header so a fresh user opening the
@@ -211,7 +227,20 @@ actor LessonsStore {
             let header = url.lastPathComponent == "plan.md"
                 ? "# Calibrator Decisions Log\n\nEvery assumption the agent's `UncertaintyCalibrator` made on your behalf is recorded here. Edit or delete entries freely.\n"
                 : "# Calibrator Lessons\n\nQuestions you've dismissed via Skip & Assume. The calibrator uses these as training signal to downgrade similar future questions.\n"
-            try? (header + block).write(to: url, atomically: true, encoding: .utf8)
+            let seedData = (header + block).data(using: .utf8) ?? Data()
+            // Create with O_CREAT | O_EXCL | O_NOFOLLOW so a pre-planted
+            // symlink at the target path causes EEXIST/ELOOP, not a write
+            // through the link.
+            let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                BiscuitsLog.storage.error("LessonsStore: seed create failed (errno \(errno)) for \(url.lastPathComponent)")
+                return
+            }
+            defer { close(fd) }
+            seedData.withUnsafeBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                _ = write(fd, base, buf.count)
+            }
         }
     }
 

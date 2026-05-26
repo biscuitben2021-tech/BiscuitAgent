@@ -146,18 +146,18 @@ final class SelfCritiqueService {
         You are a strict but fair QA reviewer for an AI assistant. Rate the assistant's most recent \(kindLabel) on how well it fulfilled the user's goal.
 
         USER GOAL:
-        \(userGoal)
+        \(Redactor.scrubSensitiveLines(userGoal, replacement: "[REDACTED — possible secret in critique goal]"))
         """
 
         if let ctx = recentContext, !ctx.trimmedBiscuitsValue.isEmpty {
-            prompt += "\n\nRECENT CONTEXT:\n\(ctx)"
+            prompt += "\n\nRECENT CONTEXT:\n\(Redactor.scrubSensitiveLines(ctx, replacement: "[REDACTED — possible secret in critique context]"))"
         }
 
         prompt += """
 
 
         ASSISTANT RESPONSE TO RATE:
-        \(assistantOutput)
+        \(Redactor.scrubSensitiveLines(assistantOutput, replacement: "[REDACTED — possible secret in critique target]"))
 
         Evaluate for:
         1. Completeness — did it actually finish what was asked?
@@ -180,7 +180,7 @@ final class SelfCritiqueService {
         // requires auth, fall through to empty (the request will fail and we fail-open).
         let key = settings.apiKey.trimmedBiscuitsValue
         if !key.isEmpty { return key }
-        if let keychainKey = KeychainHelper.shared.loadAPIKey(for: settings.modelProvider.rawValue),
+        if let keychainKey = CredentialStore.shared.loadAPIKey(for: settings.modelProvider.rawValue),
            !keychainKey.trimmedBiscuitsValue.isEmpty {
             return keychainKey
         }
@@ -215,7 +215,9 @@ final class SelfCritiqueService {
         } else if settings.modelProvider.usesGoogleAPI {
             let base = settings.resolvedBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let model = settings.resolvedModelName
-            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent?key=\(credential)") else {
+            // Put the API key in the `x-goog-api-key` header instead of the
+            // URL query string so it can't leak via logging. (Fix for v2-H1.)
+            guard let url = URL(string: "\(base)/v1beta/models/\(model):generateContent") else {
                 throw CritiqueError.notConfigured
             }
             let body: [String: Any] = [
@@ -226,6 +228,7 @@ final class SelfCritiqueService {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(credential, forHTTPHeaderField: "x-goog-api-key")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.timeoutInterval = timeout
             return req
@@ -363,8 +366,14 @@ final class SelfCritiqueService {
             passed = score >= threshold
         }
 
-        let reason = (dict["reason"] as? String) ?? ""
-        let suggested = (dict["suggestedImprovement"] as? String) ?? ""
+        let reason = Redactor.scrubOrRedactSensitiveText(
+            (dict["reason"] as? String) ?? "",
+            replacement: "[REDACTED — possible secret in critique reason]"
+        )
+        let suggested = Redactor.scrubOrRedactSensitiveText(
+            (dict["suggestedImprovement"] as? String) ?? "",
+            replacement: "[REDACTED — possible secret in critique suggestion]"
+        )
 
         return CritiqueResult(
             score: score,

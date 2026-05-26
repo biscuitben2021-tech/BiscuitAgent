@@ -1,5 +1,8 @@
 import Foundation
 import os
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - VM CLI Tool Model
 
@@ -219,10 +222,11 @@ final class VMToolRegistry: ObservableObject {
             code reviews, or test generation that would benefit from a dedicated coding agent.
 
             ## Procedure
-            1. Navigate to the project directory: `terminal_cd` to the workspace folder
-            2. Run Claude Code: `vm_cli_claude "{detailed task description}"`
-            3. Review the changes Claude Code made via `files_read` or `terminal_run git diff`
-            4. Report the results to the user
+            1. Delegate through Biscuits' supervised worker: `claude_code_delegate`
+               with `prompt`, `project_path`, and `use_git_branch: true`.
+            2. Read the returned Claude output, git status, and git diff.
+            3. Verify the change with tests/builds when possible.
+            4. Report the branch/diff summary to the user for review.
 
             ## When NOT to Use
             - Simple single-file edits (use `code_edit` instead)
@@ -278,7 +282,12 @@ final class VMToolRegistry: ObservableObject {
         do {
             let encoder = BiscuitsStorage.makeEncoder()
             let data = try encoder.encode(catalogTools)
-            try data.write(to: registryURL, options: .atomic)
+            do {
+                let oldMask = umask(0o077)
+                defer { umask(oldMask) }
+                try data.write(to: registryURL, options: .atomic)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: registryURL.path)
         } catch {
             logger.error("VMToolRegistry: failed to persist state: \(error.localizedDescription)")
         }
@@ -293,7 +302,10 @@ final class VMToolRegistry: ObservableObject {
 
             // Merge persisted state into the catalog (catalog may have new entries
             // from app updates). Persisted state wins for isInstalled, isAgentUsable.
-            let persistedMap = Dictionary(uniqueKeysWithValues: persisted.map { ($0.id, $0) })
+            // BUG FIX: use uniquingKeysWith to avoid a hard trap when the
+            // persisted JSON contains duplicate IDs (corrupted file, partial
+            // write from a crashed previous run).
+            let persistedMap = Dictionary(persisted.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             for i in catalogTools.indices {
                 if let saved = persistedMap[catalogTools[i].id] {
                     catalogTools[i].isInstalled = saved.isInstalled

@@ -15,7 +15,7 @@ struct CompactionBannerView: View {
             HStack(spacing: 8) {
                 Image(systemName: "rectangle.compress.vertical")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 Text("Compacted \(segment.originalMessages.count) earlier turn\(segment.originalMessages.count == 1 ? "" : "s") into summary")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
@@ -28,11 +28,11 @@ struct CompactionBannerView: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(hex: "#C89B3C").opacity(0.08))
+                    .fill(DesignSystem.accent.opacity(0.08))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(hex: "#C89B3C").opacity(0.25), lineWidth: 0.5)
+                    .stroke(DesignSystem.accent.opacity(0.25), lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)
@@ -56,7 +56,7 @@ struct CompactedSegmentSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "rectangle.compress.vertical")
                     .font(.headline)
-                    .foregroundColor(Color(hex: "#C89B3C"))
+                    .foregroundColor(DesignSystem.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(segment.originalMessages.count) compacted turn\(segment.originalMessages.count == 1 ? "" : "s")")
                         .font(.headline)
@@ -82,7 +82,7 @@ struct CompactedSegmentSheet: View {
                 Text("SUMMARY")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(.secondary)
-                Text(segment.summary)
+                Text(Self.capped(segment.summary))
                     .font(.callout)
                     .foregroundColor(.primary)
                     .textSelection(.enabled)
@@ -90,7 +90,7 @@ struct CompactedSegmentSheet: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(hex: "#C89B3C").opacity(0.06))
+            .background(DesignSystem.accent.opacity(0.06))
 
             Divider()
 
@@ -109,7 +109,7 @@ struct CompactedSegmentSheet: View {
                                 Spacer()
                             }
                             if !message.text.isEmpty {
-                                Text(message.text)
+                                Text(Self.capped(message.text))
                                     .font(.system(size: 12))
                                     .foregroundColor(.primary)
                                     .textSelection(.enabled)
@@ -144,7 +144,7 @@ struct CompactedSegmentSheet: View {
                     Label("Restore to conversation", systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: "#C89B3C"))
+                .tint(DesignSystem.accent)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -152,17 +152,29 @@ struct CompactedSegmentSheet: View {
         .frame(minWidth: 560, idealWidth: 640, minHeight: 480, idealHeight: 600)
     }
 
-    private var formattedTimestamp: String {
+    // BUG FIX: hoist `DateFormatter` to static constants. The sheet's
+    // verbatim transcript can have many messages; recreating a fresh
+    // formatter per row (and per timestamp render) added ICU/locale
+    // setup churn for no benefit.
+    private static let segmentTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .medium
         f.timeStyle = .short
-        return "Compacted \(f.string(from: segment.compactedAt))"
+        return f
+    }()
+
+    private static let messageTimestampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, HH:mm"
+        return f
+    }()
+
+    private var formattedTimestamp: String {
+        "Compacted \(Self.segmentTimestampFormatter.string(from: segment.compactedAt))"
     }
 
     private func formattedMessageTimestamp(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MMM d, HH:mm"
-        return f.string(from: date)
+        Self.messageTimestampFormatter.string(from: date)
     }
 
     private func roleLabel(for role: MessageRole) -> String {
@@ -176,10 +188,22 @@ struct CompactedSegmentSheet: View {
 
     private func roleColor(for role: MessageRole) -> Color {
         switch role {
-        case .user: return Color.blue
-        case .assistant: return Color(hex: "#C89B3C")
+        case .user: return DesignSystem.charcoal
+        case .assistant: return DesignSystem.accent
         case .tool: return Color.green
         case .system: return Color.gray
         }
+    }
+
+    // UI anti-pattern #5 guard: SwiftUI's Text + `.fixedSize(vertical:)` still
+    // measures the full intrinsic size of the string even inside a
+    // scrolling LazyVStack. Compacted segments can carry 100s of KB of
+    // assistant transcript — cap per-cell render at 32 KiB. Full text
+    // remains copy-selectable up to the cap; users can export the
+    // conversation for the full value.
+    fileprivate static func capped(_ s: String) -> String {
+        let cap = 32_768
+        if s.count <= cap { return s }
+        return String(s.prefix(cap)) + "\n\n[Truncated — use Copy/Export for full content]"
     }
 }

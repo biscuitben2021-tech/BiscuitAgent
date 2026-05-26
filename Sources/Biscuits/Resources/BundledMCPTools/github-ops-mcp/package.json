@@ -1,0 +1,16 @@
+{
+  "name": "github-ops-mcp",
+  "version": "1.0.0",
+  "description": "GitHub operations MCP server — PRs, issues, releases, Actions, code search, reviews, reactions. REST + GraphQL via fetch; token from GITHUB_TOKEN env var only.",
+  "type": "module",
+  "bin": {
+    "github-ops-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}

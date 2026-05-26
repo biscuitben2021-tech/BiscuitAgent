@@ -1,6 +1,9 @@
 import Foundation
 import Combine
 import UserNotifications
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Task Scheduler
 //
@@ -386,6 +389,16 @@ final class TaskScheduler: ObservableObject {
         guard let dueTask = tasks.first(where: { task in
             task.isEnabled && !executingTaskIDs.contains(task.id) && isDue(task, at: now)
         }) else { return }
+        // BUG FIX (MED-7): claim the slot synchronously here so a coincident
+        // timer tick or a manual `runDue` invocation can't dispatch a second
+        // task before `executeScheduledTask` assigns runningTaskID. Without
+        // this, the `guard runningTaskID == nil` check above could pass
+        // twice and two scheduled tasks would run concurrently (cost-budget
+        // / runner-busy guards depend on the single-task invariant).
+        // We only set `runningTaskID` here — `executingTaskIDs.insert` is
+        // left to `executeScheduledTask` because that path has its own
+        // `guard !executingTaskIDs.contains(...)` check.
+        runningTaskID = dueTask.id
         Task { [weak self] in
             await self?.executeScheduledTask(dueTask)
         }
@@ -420,7 +433,14 @@ final class TaskScheduler: ObservableObject {
         case .daily(let hour, let minute):
             let calendar = Calendar.current
             let components = calendar.dateComponents([.hour, .minute], from: now)
-            guard components.hour == hour && components.minute == minute else { return false }
+            // Widen the trigger window: fire if the current time is AT or PAST
+            // the target time today. This handles the case where the Mac was
+            // asleep during the exact target minute. The `lastRunAt` same-day
+            // guard prevents double-firing.
+            guard let nowHour = components.hour, let nowMin = components.minute else { return false }
+            let nowMinutes = nowHour * 60 + nowMin
+            let targetMinutes = hour * 60 + minute
+            guard nowMinutes >= targetMinutes else { return false }
             if let lastRun = task.lastRunAt {
                 return !calendar.isDate(lastRun, inSameDayAs: now)
             }
@@ -429,12 +449,16 @@ final class TaskScheduler: ObservableObject {
         case .weekly(let dayOfWeek, let hour, let minute):
             let calendar = Calendar.current
             let components = calendar.dateComponents([.weekday, .hour, .minute], from: now)
-            guard components.weekday == dayOfWeek,
-                  components.hour == hour,
-                  components.minute == minute else { return false }
+            guard components.weekday == dayOfWeek else { return false }
+            // Widen the trigger window past the exact target minute so a Mac
+            // that wakes after the scheduled minute still fires. Same-minute
+            // granularity guard against double-fire via lastRunAt.
+            guard let nowHour = components.hour, let nowMin = components.minute else { return false }
+            let nowMinutes = nowHour * 60 + nowMin
+            let targetMinutes = hour * 60 + minute
+            guard nowMinutes >= targetMinutes else { return false }
             if let lastRun = task.lastRunAt {
-                // Don't re-trigger in the same week-minute window
-                return !calendar.isDate(lastRun, equalTo: now, toGranularity: .minute)
+                return !calendar.isDate(lastRun, inSameDayAs: now)
             }
             return true
         }
@@ -445,6 +469,13 @@ final class TaskScheduler: ObservableObject {
     /// Execute a scheduled task. Creates a fresh conversation context and
     /// delegates to the registered runner callback.
     private func executeScheduledTask(_ task: ScheduledTask) async {
+        // Ensure runningTaskID is always cleared on every exit path so the
+        // scheduler cannot wedge permanently if an early guard fires.
+        defer {
+            if runningTaskID == task.id {
+                runningTaskID = nil
+            }
+        }
         guard let executor = onExecuteTask else {
             BiscuitsLog.autonomous.error("TaskScheduler: no executor configured, cannot run '\(task.name)'")
             return
@@ -481,9 +512,7 @@ final class TaskScheduler: ObservableObject {
         }
 
         executingTaskIDs.remove(task.id)
-        if runningTaskID == task.id {
-            runningTaskID = nil
-        }
+        // runningTaskID is cleared by the defer at the top of this method.
 
         // Send notification if configured
         if task.notifyOnComplete {
@@ -605,7 +634,14 @@ final class TaskScheduler: ObservableObject {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             }
             let data = try encoder.encode(tasks)
+            // TOCTOU guard (matches fixes #91/#103/#104/#110/#111/#112): narrow
+            // birth mode to 0600. Scheduled tasks hold user-authored natural-
+            // language prompts that can contain credentials, tokens, or PII
+            // the user pasted when configuring the task.
+            let oldMask = umask(0o077)
+            defer { umask(oldMask) }
             try data.write(to: storageURL, options: [.atomic])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
         } catch {
             BiscuitsLog.autonomous.error("TaskScheduler: failed to save tasks — \(error.localizedDescription)")
         }
@@ -628,6 +664,21 @@ final class TaskScheduler: ObservableObject {
             return nil
         }
 
+        // Weekly format: "weekly on Monday at H:MM" or "every Monday at H:MM"
+        let weeklyPattern = try? NSRegularExpression(
+            pattern: "(?:weekly on|every)\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\s+at\\s+(\\S+)",
+            options: .caseInsensitive
+        )
+        if let match = weeklyPattern?.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let dayRange = Range(match.range(at: 1), in: lower),
+           let timeRange = Range(match.range(at: 2), in: lower) {
+            let dayName = String(lower[dayRange])
+            let timeStr = String(lower[timeRange])
+            if let dow = dayOfWeekFromName(dayName), let (hour, minute) = parseTime(timeStr) {
+                return .weekly(dayOfWeek: dow, hour: hour, minute: minute)
+            }
+        }
+
         // Interval format: "every N minutes/hours/seconds"
         if lower.hasPrefix("every ") {
             let rest = String(lower.dropFirst(6)).trimmingCharacters(in: .whitespaces)
@@ -643,21 +694,6 @@ final class TaskScheduler: ObservableObject {
                 return .daily(hour: hour, minute: minute)
             }
             return nil
-        }
-
-        // Weekly format: "weekly on Monday at H:MM" or "every Monday at H:MM"
-        let weeklyPattern = try? NSRegularExpression(
-            pattern: "(?:weekly on|every)\\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\s+at\\s+(\\S+)",
-            options: .caseInsensitive
-        )
-        if let match = weeklyPattern?.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
-           let dayRange = Range(match.range(at: 1), in: lower),
-           let timeRange = Range(match.range(at: 2), in: lower) {
-            let dayName = String(lower[dayRange])
-            let timeStr = String(lower[timeRange])
-            if let dow = dayOfWeekFromName(dayName), let (hour, minute) = parseTime(timeStr) {
-                return .weekly(dayOfWeek: dow, hour: hour, minute: minute)
-            }
         }
 
         // "at H:MM[am/pm]" (one-shot today/tomorrow)

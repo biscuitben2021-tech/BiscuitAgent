@@ -139,6 +139,49 @@ final class VerificationSession {
 /// The tool calls `runClaims(_:)` whenever the agent invokes `verify_completion`;
 /// the loop calls `beginSession`, `requireVerification`, and `endSession` around
 /// the completion path. Both sides observe the same `activeSession`.
+
+// MARK: - Concurrency
+//
+// `VerificationGate` is `@MainActor`-isolated. All session-lifecycle
+// transitions and claim-result writes are serialized by the main actor —
+// no torn-state hazard. The hazard is at the SEMANTIC level: there is
+// exactly ONE `activeSession` slot. `beginSession(...)` overwrites
+// whatever's there, and `runClaims(...)` records the result onto the
+// current slot. With the M-X.2 follow-up wiring (2026-05-19), every
+// per-session multi-session `AssistantService` now holds a `weak var
+// verificationGate` pointing at the SAME singleton owned by
+// `AutonomousAgentLoop`. If two sessions both enter verify-completion
+// territory simultaneously, the second `beginSession` evicts the first
+// and the first session's claim results are lost.
+//
+// FIXME: multi-session re-entrancy. Mutable state shared across sessions:
+//   - `activeSession: VerificationSession?` (the single slot).
+//   - `activeSession.results` (claim-result accumulator inside the slot).
+// Why these race under concurrent multi-session use: every per-session
+// service shares the singleton; concurrent `beginSession` calls clobber
+// each other's `activeSession`. `runClaims` always writes to the latest
+// `activeSession`, so a session that began earlier but ran claims later
+// would record into the WRONG session's accumulator.
+// Today this is contained:
+//   - The autonomous loop's `runVerificationGate` is the only caller
+//     that pairs `beginSession` / `endSession`. Per-session multi-session
+//     services do NOT have their own autonomous loop, so they cannot open
+//     a session of their own — they can only call `runClaims(...)` via
+//     `VerifyCompletionTool`, which records onto the currently-active
+//     session if one exists (or returns the Verification without storing
+//     it on a session, since `activeSession.record` runs inside the call
+//     site that owns the session).
+// The correct fix shape mirrors `PersonaManager`'s recommended pattern:
+// key the active-session state by `conversationID` (or by the task-local
+// `MultiSessionContext.currentSessionID`) so two sessions can run
+// verification gates concurrently without clobbering each other. Until
+// that lands, treat the gate as "the autonomous loop owns the gate state;
+// per-session services hold a read-side pointer for reaching `runClaims`
+// only".
+// How to apply: anyone planning to give per-session sessions their own
+// autonomous loops MUST refactor the active-session slot to a keyed map
+// first, or wire each session's loop to a freshly-allocated `VerificationGate`
+// instance.
 @MainActor
 final class VerificationGate: ObservableObject {
 
@@ -146,31 +189,41 @@ final class VerificationGate: ObservableObject {
 
     weak var linuxBridge: LinuxBridge?
     weak var eventStore: AgentEventStore?
-    private let urlSession: URLSession
 
     // MARK: State
 
-    /// The currently active session, if a verification-required task is in
-    /// flight. Published so views can observe gate state for diagnostics.
-    @Published private(set) var activeSession: VerificationSession?
+    /// Active sessions keyed by conversationID. The autonomous loop's session
+    /// uses the conversation's UUID; a nil-keyed session uses UUID() as fallback.
+    /// HIGH fix (deep-bug-hunt): replaced the single `activeSession` slot with
+    /// a keyed map so two concurrent autonomous loops (multi-session) don't
+    /// clobber each other's verification state.
+    @Published private(set) var activeSessions: [UUID: VerificationSession] = [:]
 
-    init(urlSession: URLSession = .shared) {
-        self.urlSession = urlSession
+    /// Convenience accessor for the single-session case (backward compat).
+    /// Returns the most recently begun session when only one exists.
+    var activeSession: VerificationSession? {
+        activeSessions.values.first
     }
+
+    init() {}
 
     // MARK: Session Lifecycle
 
-    /// Open a new verification session. Replaces any prior session — the loop
-    /// is single-threaded per conversation so concurrent sessions aren't a
-    /// concern; sub-agents run in their own isolated context.
+    /// Open a new verification session keyed by conversationID.
     func beginSession(scope: VerificationScope, conversationID: UUID?) {
-        activeSession = VerificationSession(scope: scope, conversationID: conversationID)
+        let key = conversationID ?? UUID()
+        activeSessions[key] = VerificationSession(scope: scope, conversationID: conversationID)
     }
 
-    /// Drop the active session. Called by the loop when the task transitions
-    /// to .completed, .failed, or .canceled.
-    func endSession() {
-        activeSession = nil
+    /// Drop the session for the given conversationID. Falls back to clearing
+    /// the first session if conversationID is nil (single-session compat).
+    func endSession(conversationID: UUID? = nil) {
+        if let key = conversationID {
+            activeSessions.removeValue(forKey: key)
+        } else {
+            // Legacy single-session: clear the first (and presumably only) session.
+            activeSessions.removeAll()
+        }
     }
 
     // MARK: Claim Execution
@@ -178,13 +231,38 @@ final class VerificationGate: ObservableObject {
     /// Run every claim against the appropriate backend, build a Verification
     /// summary, store it in the active session (if any), and emit one
     /// `.toolCall`-style event per claim plus one rollup event.
-    func runClaims(_ claims: [Claim]) async -> Verification {
+    func runClaims(_ claims: [Claim], conversationID: UUID? = nil) async -> Verification {
+        // BUG FIX: Cap claim count. Each command runner has a 60s timeout
+        // and each URL fetch a 15s deadline; an LLM that submits 100
+        // claims would serialize for many minutes and could be used to
+        // DoS the gate. 32 claims is well above any realistic completion
+        // proof while bounding the worst-case wall time.
+        //
+        // HIGH fix (deep-bug-hunt): when truncation occurs, force
+        // overallPass = false and surface the truncation so the agent
+        // knows to submit remaining claims in a follow-up call.
+        let maxClaims = 32
+        let truncated = claims.count > maxClaims
+        let boundedClaims = Array(claims.prefix(maxClaims))
+
         var results: [ClaimResult] = []
         var artifacts: [String: Bool] = [:]
         var tests: [TestResult] = []
         var acceptance: [AcceptanceResult] = []
 
-        for claim in claims {
+        for claim in boundedClaims {
+            // HIGH fix (deep-bug-hunt): check for task cancellation
+            // between claims so a user pressing Cancel doesn't hang
+            // up to 96 minutes waiting for serial claim execution.
+            if Task.isCancelled {
+                results.append(ClaimResult(
+                    claim: claim,
+                    passed: false,
+                    actual: "cancelled",
+                    detail: "Task was cancelled before this claim could run."
+                ))
+                break
+            }
             let result = await runSingle(claim)
             results.append(result)
 
@@ -219,7 +297,19 @@ final class VerificationGate: ObservableObject {
             }
         }
 
-        let overallPass = !results.isEmpty && results.allSatisfy { $0.passed }
+        // HIGH fix (deep-bug-hunt): if claims were truncated, append a
+        // synthetic failed result and force overallPass = false so the
+        // agent cannot declare completion on un-verified work.
+        if truncated {
+            let dropped = claims.count - maxClaims
+            results.append(ClaimResult(
+                claim: .fileExists(path: "[truncation-marker]"),
+                passed: false,
+                actual: "\(dropped) additional claim(s) were not checked",
+                detail: "Submit the remaining claims in a follow-up verify_completion call."
+            ))
+        }
+        let overallPass = !truncated && !results.isEmpty && results.allSatisfy { $0.passed }
         let verification = Verification(
             artifactsExist: artifacts,
             testsRun: tests,
@@ -228,8 +318,15 @@ final class VerificationGate: ObservableObject {
             results: results
         )
 
-        activeSession?.record(verification)
-        logVerification(verification)
+        // Record to the correct keyed session.
+        let session: VerificationSession? = {
+            if let cid = conversationID {
+                return activeSessions[cid]
+            }
+            return activeSessions.values.first
+        }()
+        session?.record(verification)
+        logVerification(verification, session: session)
         return verification
     }
 
@@ -314,15 +411,17 @@ final class VerificationGate: ObservableObject {
                 detail: "VerificationGate has no LinuxBridge; cannot run command."
             )
         }
-        let result = await bridge.exec(cmd, timeout: 60)
-        let passed = result.exitCode == 0
-        // Trim noisy stdout for the actual field — keep the full thing in detail.
-        let stdoutTail = String(result.stdout.suffix(160)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // SECURITY: `commandSucceeds` used to pass the agent-supplied
+        // `cmd` straight into `bridge.exec`. `verify_completion` is now
+        // classified as mutating and gated as `.confirm`, but this claim
+        // shape is still disabled until a claim-aware permission gate can
+        // distinguish pure probes from shell execution.
+        _ = bridge  // suppress unused-variable warning for the guard
         return ClaimResult(
             claim: .commandSucceeds(cmd: cmd),
-            passed: passed,
-            actual: "exit \(result.exitCode)",
-            detail: stdoutTail.isEmpty ? nil : stdoutTail
+            passed: false,
+            actual: "claim type disabled",
+            detail: "commandSucceeds claims are disabled because they bypass the permission matrix. Use terminal_run to execute the command, then verify the result with fileExists or fileContains."
         )
     }
 
@@ -337,10 +436,22 @@ final class VerificationGate: ObservableObject {
         }
         var request = URLRequest(url: parsed)
         request.httpMethod = "GET"
-        request.timeoutInterval = 15
+        // The URL is LLM-controlled (the agent emits `urlReturns` claims via
+        // `verify_completion`). Route through `SSRFGuardedFetcher` so DNS is
+        // resolved once at preflight and the socket is pinned to that
+        // validated IP literal — closing the TOCTOU window URLSession leaves
+        // open between preflight resolve and TCP-connect resolve. The fetcher
+        // also re-validates redirect targets and rejects private/reserved
+        // ranges + cloud-metadata endpoints. Body is discarded; the cap is
+        // generous (1 MB) so a typical landing page doesn't trip
+        // `responseTooLarge` while we only inspect the status code.
         do {
-            let (_, response) = try await urlSession.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let (_, response) = try await SSRFGuardedFetcher.fetch(
+                request: request,
+                maxBytes: 1 * 1024 * 1024,
+                timeout: 15
+            )
+            let code = response.statusCode
             let passed = code == expectedCode
             return ClaimResult(
                 claim: .urlReturns(url: url, statusCode: expectedCode),
@@ -389,7 +500,14 @@ final class VerificationGate: ObservableObject {
 
         let cmd: String
         if manifests.contains("package.json") {
-            cmd = "npm test -- --testNamePattern='\(escapedFilter)' 2>&1 || npm test 2>&1"
+            // BUG FIX (MED-9): the previous fallback `|| npm test 2>&1`
+            // launched the FULL test suite if the filtered test failed —
+            // which is the common case for any single test failure. A non-
+            // matching filter would then run an unbounded suite inside the
+            // 180-second verification budget. Drop the fallback: if the
+            // filtered test fails, return failure (the agent can re-issue
+            // with a different filter or fall back to its own retry logic).
+            cmd = "npm test -- --testNamePattern='\(escapedFilter)' 2>&1"
         } else if manifests.contains("Cargo.toml") {
             cmd = "cargo test '\(escapedFilter)' 2>&1"
         } else if manifests.contains("pytest.ini") || manifests.contains("pyproject.toml") {
@@ -420,15 +538,16 @@ final class VerificationGate: ObservableObject {
 
     // MARK: - Event Logging
 
-    private func logVerification(_ verification: Verification) {
+    private func logVerification(_ verification: Verification, session: VerificationSession? = nil) {
         guard let store = eventStore else { return }
+        let effectiveSession = session ?? activeSession
         let metadata: [String: String] = [
-            "scope": activeSession?.scope.label ?? "unknown",
+            "scope": effectiveSession?.scope.label ?? "unknown",
             "claims": String(verification.results.count),
             "passed": String(verification.results.filter(\.passed).count),
             "failed": String(verification.results.filter { !$0.passed }.count),
             "overall_pass": verification.overallPass ? "true" : "false",
-            "attempt": String(activeSession?.attemptCount ?? 1)
+            "attempt": String(effectiveSession?.attemptCount ?? 1)
         ]
         store.log(AgentEvent(
             type: .critique,
@@ -437,7 +556,7 @@ final class VerificationGate: ObservableObject {
             outputStatus: verification.overallPass,
             errorCode: verification.overallPass ? nil : "VERIFICATION_FAILED",
             metadata: metadata,
-            conversationID: activeSession?.conversationID?.uuidString
+            conversationID: effectiveSession?.conversationID?.uuidString
         ))
     }
 
@@ -461,6 +580,176 @@ final class VerificationGate: ObservableObject {
         lines.append("")
         lines.append("Fix each failing claim above, then call verify_completion again with the same claims to re-check. Do not say the task is done until verify_completion returns overallPass=true.")
         return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Phase 2 (Agent Auto) Tightened Gate
+
+    /// Reasons a Level 3 task may fail the tightened final gate. Surfaced
+    /// to the autonomous loop so the user-facing failure message can
+    /// enumerate the exact misses.
+    enum AgentAutoGateMiss: Equatable {
+        /// `verify_completion` was never called for this session.
+        case missingVerifyCall
+        /// The most recent `verify_completion` did not pass.
+        case verificationFailed
+        /// One or more files claimed to be changed don't exist on disk.
+        case missingArtifacts([String])
+        /// Code-touching task didn't run any tests/builds, judged by absence
+        /// of `terminal_run` or test-runner tool calls in the audit log.
+        case noTestsRun
+        /// At least one `requireApproval` decision had no follow-up audit
+        /// event resolving it to user-approved / auto-approved / denied.
+        case unresolvedApprovals(Int)
+        /// One or more external actions in the audit log were neither
+        /// allowlisted nor approved.
+        case externalActionsNotApproved([String])
+
+        var description: String {
+            switch self {
+            case .missingVerifyCall:
+                return "verify_completion was not called for this task"
+            case .verificationFailed:
+                return "verify_completion did not return overallPass=true"
+            case .missingArtifacts(let xs):
+                return "claimed artifacts missing: \(xs.joined(separator: ", "))"
+            case .noTestsRun:
+                return "task involved code changes but no tests / builds ran"
+            case .unresolvedApprovals(let n):
+                return "\(n) requireApproval decision(s) without a matching resolution"
+            case .externalActionsNotApproved(let xs):
+                return "external action(s) not approved: \(xs.joined(separator: ", "))"
+            }
+        }
+    }
+
+    /// Result of the tightened Level 3 final gate.
+    struct AgentAutoGateResult: Equatable {
+        let passed: Bool
+        let misses: [AgentAutoGateMiss]
+    }
+
+    /// Phase 2 final verification gate for Agent Auto. Tighter than the
+    /// chat-turn gate: requires verify_completion to have passed AND every
+    /// requireApproval audit event to have a matching resolution AND every
+    /// external action to be either pre-approved or user-confirmed.
+    ///
+    /// The audit-log scan is best-effort — events are matched by
+    /// `(toolName, conversationID)` pairing within this session's window.
+    /// Callers should treat a `passed == false` result as advisory and
+    /// surface the misses to the user so they can resolve each one
+    /// individually.
+    func runAgentAutoFinalGate(
+        eventStore: AgentEventStore?,
+        bridge: LinuxBridge?,
+        sessionStartedAt: Date,
+        codeTaskHeuristic: Bool
+    ) async -> AgentAutoGateResult {
+        var misses: [AgentAutoGateMiss] = []
+
+        // 1. verify_completion must have run AND passed.
+        guard let session = activeSession else {
+            return AgentAutoGateResult(passed: false, misses: [.missingVerifyCall])
+        }
+        guard let last = session.lastResult else {
+            misses.append(.missingVerifyCall)
+            return AgentAutoGateResult(passed: false, misses: misses)
+        }
+        if !last.overallPass {
+            misses.append(.verificationFailed)
+        }
+
+        // 2. Claimed artifacts (fileExists / fileContains) must actually
+        //    exist on disk. The verify_completion runner already checked
+        //    these — a fresh check defends against the file being deleted
+        //    between the verify call and the gate decision.
+        if let bridge = bridge {
+            var missingPaths: [String] = []
+            // HIGH fix (deep-bug-hunt): cap the number of re-checked paths
+            // and add cancellation between iterations to avoid blocking the
+            // final gate for tens of seconds on large artifact lists.
+            let maxArtifactRecheck = 20
+            var checkedCount = 0
+            for (path, _) in last.artifactsExist {
+                if Task.isCancelled { break }
+                guard checkedCount < maxArtifactRecheck else { break }
+                checkedCount += 1
+                do {
+                    _ = try await bridge.fileInfo(path)
+                } catch {
+                    missingPaths.append(path)
+                }
+            }
+            if !missingPaths.isEmpty {
+                misses.append(.missingArtifacts(missingPaths))
+            }
+        }
+
+        // 3. Audit-log scan. Only runs when an event store is wired.
+        if let store = eventStore {
+            let events = store.query(
+                since: sessionStartedAt,
+                limit: 5000
+            )
+            // 3a. Code-task heuristic: at least one terminal_run / test
+            //     runner call must appear if codeTaskHeuristic is true.
+            if codeTaskHeuristic {
+                let testish: Set<String> = [
+                    "terminal_run", "ide_test_run",
+                ]
+                let sawTest = events.contains {
+                    if let n = $0.toolName, testish.contains(n) { return true }
+                    return false
+                }
+                if !sawTest {
+                    misses.append(.noTestsRun)
+                }
+            }
+            // 3b. Approval reconciliation. Every requireApproval outcome
+            //     in the audit log must have been resolved. We use the
+            //     metadata `outcome` key written by AutonomyResolver:
+            //     `userApproved` / `autoApproved` / `denied` are resolved;
+            //     anything else (including a missing key) is unresolved.
+            var unresolved = 0
+            for ev in events where ev.type == .permissionCheck {
+                let meta = decodeMetadata(ev.metadata)
+                let outcome = meta["outcome"] ?? ""
+                if outcome.isEmpty {
+                    unresolved += 1
+                }
+            }
+            if unresolved > 0 {
+                misses.append(.unresolvedApprovals(unresolved))
+            }
+            // 3c. External actions: any audit event with metadata
+            //     `risk: medium` or `risk: high` AND a non-approved
+            //     outcome. The router writes the autonomy-decision audit
+            //     entry with both fields, so we can scan in one pass.
+            var notApproved: [String] = []
+            for ev in events where ev.type == .permissionCheck {
+                let meta = decodeMetadata(ev.metadata)
+                let risk = meta["risk"] ?? ""
+                let outcome = meta["outcome"] ?? ""
+                if (risk == "medium" || risk == "high")
+                    && outcome != "userApproved"
+                    && outcome != "autoApproved" {
+                    notApproved.append(ev.toolName ?? "unknown")
+                }
+            }
+            if !notApproved.isEmpty {
+                misses.append(.externalActionsNotApproved(notApproved))
+            }
+        }
+
+        return AgentAutoGateResult(passed: misses.isEmpty, misses: misses)
+    }
+
+    /// Decode the JSON-encoded metadata stored on an AgentEvent.
+    private func decodeMetadata(_ raw: String?) -> [String: String] {
+        guard let raw = raw,
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data)
+        else { return [:] }
+        return dict
     }
 
     /// Prompt fed back when the agent tried to mark a task complete without

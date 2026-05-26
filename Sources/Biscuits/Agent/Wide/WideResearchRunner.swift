@@ -5,6 +5,7 @@ import Foundation
 enum WideResearchError: LocalizedError {
     case fanoutOutOfRange(Int)
     case allowlistOutsideParent([String])
+    case emptyAllowlist
     case budgetWouldExceed(estimateUSD: Double, capUSD: Double)
     case allSlotsFailed(String)
 
@@ -15,6 +16,8 @@ enum WideResearchError: LocalizedError {
         case .allowlistOutsideParent(let names):
             let preview = names.prefix(5).joined(separator: ", ")
             return "wide_research allowlist contains tools the parent can't see: \(preview)."
+        case .emptyAllowlist:
+            return "wide_research resolved allowlist is empty — slots would have no tools to call. Pass tool_allowlist explicitly or ensure the parent exposes at least one read-only research tool."
         case .budgetWouldExceed(let est, let cap):
             return String(
                 format: "wide_research would exceed the requested budget cap (est $%.4f > $%.4f). Lower fanout or raise the cap.",
@@ -247,6 +250,16 @@ final class WideResearchRunner {
         } else {
             resolvedAllowlist = Self.defaultReadOnlyAllowlist.intersection(parentToolNames)
         }
+        // BUG FIX (parity with SubAgentRunner): if the resolved allowlist ends
+        // up empty (e.g. the parent has none of the default read-only research
+        // tools registered, or the caller explicitly passed `["task"]` which
+        // gets fully stripped), every slot would spawn a sub-agent with zero
+        // tools — burning N parallel turns of model spend to produce empty
+        // answers and a guaranteed `allSlotsFailed` at the end. Reject up
+        // front so the user gets a clear error instead of a billed no-op.
+        if resolvedAllowlist.isEmpty {
+            throw WideResearchError.emptyAllowlist
+        }
 
         // ── Pre-flight cost check ─────────────────────────────────────────
         // Conservative estimate: assume each slot burns its full token cap on a
@@ -306,6 +319,35 @@ final class WideResearchRunner {
         var slotResults: [WideSlotResult] = []
         slotResults.reserveCapacity(resolvedFanout)
 
+        // Phase E: capture the parent's multi-session context before spawning
+        // the group so each slot inherits the SAME session id. Swift's
+        // structured `TaskGroup.addTask` propagates task locals naturally
+        // (only `Task.detached` breaks inheritance), but capturing into a
+        // local first then re-binding via `MultiSessionContext.withSession`
+        // inside each slot is the explicit, audit-friendly version: the
+        // intent is in the code, not in an implicit detail of the language.
+        // The `parentSessionID` may be nil — when it is, the slot runs with
+        // no session binding (the `withSession` wrapper is only applied when
+        // we have an id to bind).
+        let parentSessionID = MultiSessionContext.currentSessionID
+
+        // BUG FIX (draft audit): suppress Draft Mode / Plan Mode prompt
+        // hints for the duration of the wide-research fan-out. Each slot
+        // builds its own sub-router (no `draftCoordinator`), so its
+        // mutating tools fire for real — but the parent's static hint
+        // would still tell the slot's prompt "Draft Mode is ON; queue
+        // mutating calls", which is wrong for the slot. Save+restore at
+        // the fan-out boundary (not per-slot) so concurrent slots don't
+        // race the static flag through each others' awaits.
+        let priorDraftHint = SystemPromptBuilder.draftModeHintIsEnabled
+        let priorPlanHint = SystemPromptBuilder.planModeHintIsEnabled
+        SystemPromptBuilder.setDraftModeHint(false)
+        SystemPromptBuilder.setPlanModeHint(false)
+        defer {
+            SystemPromptBuilder.setDraftModeHint(priorDraftHint)
+            SystemPromptBuilder.setPlanModeHint(priorPlanHint)
+        }
+
         try await withThrowingTaskGroup(of: WideSlotResult.self) { group in
             var nextSlot = 0
             // Reduce concurrency for local providers (Ollama, LM Studio) that
@@ -328,7 +370,9 @@ final class WideResearchRunner {
                             error: "runner deallocated"
                         )
                     }
-                    return await self.runOneSlot(
+                    return await Self.runSlotInSessionContext(
+                        parentSessionID: parentSessionID,
+                        runner: self,
                         slotIndex: i,
                         slotCount: resolvedFanout,
                         label: input.label,
@@ -357,7 +401,9 @@ final class WideResearchRunner {
                                 error: "runner deallocated"
                             )
                         }
-                        return await self.runOneSlot(
+                        return await Self.runSlotInSessionContext(
+                            parentSessionID: parentSessionID,
+                            runner: self,
                             slotIndex: i,
                             slotCount: resolvedFanout,
                             label: input.label,
@@ -427,6 +473,52 @@ final class WideResearchRunner {
 
     // MARK: - Slot execution
 
+    /// Phase E helper: invoke `runOneSlot` inside the parent's multi-session
+    /// task-local binding so any tool the slot fires (file edits,
+    /// coordination calls, etc.) attributes itself to the parent session
+    /// in `progress.md`. When `parentSessionID` is nil (the normal main-
+    /// chat case where wide research isn't running inside multi-session
+    /// mode), the slot runs without a session binding — same behaviour as
+    /// before Phase E.
+    ///
+    /// Static so the call site doesn't need to capture `self` twice (once
+    /// for the closure and once for the binding); the `runner` parameter
+    /// is forwarded explicitly. Marked `@MainActor` to match the runner.
+    @MainActor
+    private static func runSlotInSessionContext(
+        parentSessionID: UUID?,
+        runner: WideResearchRunner,
+        slotIndex: Int,
+        slotCount: Int,
+        label: String,
+        prompt: String,
+        allowlist: Set<String>,
+        maxTurns: Int,
+        sharedScratchpadKey: String?,
+        parentToolCallID: String,
+        parentConversationID: String?,
+        parentMessageID: String?
+    ) async -> WideSlotResult {
+        let invoke: () async -> WideSlotResult = {
+            await runner.runOneSlot(
+                slotIndex: slotIndex,
+                slotCount: slotCount,
+                label: label,
+                prompt: prompt,
+                allowlist: allowlist,
+                maxTurns: maxTurns,
+                sharedScratchpadKey: sharedScratchpadKey,
+                parentToolCallID: parentToolCallID,
+                parentConversationID: parentConversationID,
+                parentMessageID: parentMessageID
+            )
+        }
+        if let parentSessionID {
+            return await MultiSessionContext.withSession(parentSessionID, body: invoke)
+        }
+        return await invoke()
+    }
+
     /// Run one slot's sub-agent end-to-end. Always returns a `WideSlotResult` —
     /// errors are caught and surfaced via the `error` field so the parent task
     /// group can keep collecting from the other slots.
@@ -495,8 +587,26 @@ final class WideResearchRunner {
         svc.maxTokensPerConversation = Self.perSlotTokenCap
 
         var localConversation = Conversation(messages: [])
+        // ── Provenance inheritance (security gate for credentials/history) ─
+        // A wide-research slot is spawned from the parent's turn — the slot
+        // prompt is constructed from parent-conversation context (potentially
+        // tool-fetched, prompt-injectable content). Calling `svc.send` without
+        // an explicit provenance defaults to `.userChat`, which would let a
+        // slot spawned from a tool-driven turn reach `credentials_*` /
+        // `history_read` tools — bypassing the gate the parent's
+        // `currentTurnProvenance` was supposed to enforce. Inherit the parent
+        // router's provenance and demote `.userChat` to `.toolResult` so the
+        // gate applies transitively across up to 32 parallel slots.
+        let inheritedProvenance: InputProvenance =
+            parentRouter.currentTurnProvenance.canAuthorizeCredentialsAccess
+            ? .toolResult
+            : parentRouter.currentTurnProvenance
         do {
-            try await svc.send(userText: prompt, conversation: &localConversation)
+            try await svc.send(
+                userText: prompt,
+                conversation: &localConversation,
+                provenance: inheritedProvenance
+            )
         } catch {
             return WideSlotResult(
                 slotIndex: slotIndex,

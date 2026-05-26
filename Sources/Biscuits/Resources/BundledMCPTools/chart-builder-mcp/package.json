@@ -1,0 +1,22 @@
+{
+  "name": "chart-builder-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for programmatic chart generation: bar / line / area / scatter / pie / histogram / heatmap / boxplot, rendered to SVG or PNG via Vega-Lite. Accepts inline data or CSV, supports multi-series, facets, regression lines, annotations, and publication-quality styling.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "chart-builder-mcp": "src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "vega": "^5.30.0",
+    "vega-lite": "^5.21.0"
+  },
+  "license": "MIT"
+}
