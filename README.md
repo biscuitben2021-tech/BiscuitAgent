@@ -4,6 +4,8 @@
 
 Biscuits is a SwiftUI macOS app for running an AI agent against a real working folder. On first launch, you choose or create a workspace. The agent's readable and writable surface is contained to that workspace, with credentials separated behind an explicit unlock flow.
 
+This public repository is intentionally scoped to the code-side package: Swift sources, tests, resources, scripts, build entrypoint, README, license, and git metadata. Generated app bundles, local VM images, credentials, editor state, and internal planning/workflow notes are not part of the repo.
+
 ## Highlights
 
 - **Native workspace shell**: chat, desktop-style app windows, file browser, code editor, terminal sessions, previews, notes, package manager, and database tools.
